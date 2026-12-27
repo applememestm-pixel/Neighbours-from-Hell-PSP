@@ -1,0 +1,738 @@
+#include <pspgu.h>
+#include <pspkernel.h>
+#include <pspctrl.h>
+#include <pspinit.h>
+#include <pspiofilemgr.h>
+#include <pspsysmem.h>
+#include <stdio.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+void music_start(void); void music_select(int); void music_jingle(int); void sfx_play(int); void music_stop(void);
+#include "src-v6/engine/graphics/g2d.h"
+#include "src-v6/engine/pc_import/pc_scene.h"
+#include "src-v6/engine/pc_import/gameplay_import.h"
+#include "src-v6/engine/pc_import/episode_runtime.h"
+#include "src-v6/engine/pc_import/episode_visuals.h"
+#include "menu_nav.h"
+#include "startup.h"
+#include "brief_heights_en.h"
+#include "input_state.h"
+#include "parity_assets.h"
+#include "peep_anim.h"
+#include "house_anim_v24.h"
+#include "door_anim_v31.h"
+#include "sneak_anim_v31.h"
+#include "wardrobe_anim_v31.h"
+static g2dImage *source_doors[3],*pet_sprites[4],*door_anim_tex[6],*woody_sneak_tex;
+static g2dImage *peep_actor_sheets[3];
+PSP_MODULE_INFO("NFH Season1",0,1,0);
+PSP_MAIN_THREAD_ATTR(THREAD_ATTR_VFPU|THREAD_ATTR_USER);
+static volatile int running=1;
+static int exit_cb(int a,int b,void*p){(void)a;(void)b;(void)p;running=0;return 0;}
+static int cb_thread(SceSize a,void*p){(void)a;(void)p;int id=sceKernelCreateCallback("exit",exit_cb,NULL);sceKernelRegisterExitCallback(id);sceKernelSleepThreadCB();return 0;}
+static void callbacks(void){int id=sceKernelCreateThread("callbacks",cb_thread,0x11,0xFA0,0,NULL);if(id>=0)sceKernelStartThread(id,0,NULL);}
+static const char *episode_ids[]={"level_DIY","level_art","level_barbecue","level_bath","level_fitness","level_hunter","level_laundry","level_mail","level_peep","level_piano","level_pie","level_pig","level_sofa","level_suntan","tutorial_1","tutorial_2","tutorial_3"};
+static NfhPcScene scene;static NfhGameplayEpisode gameplay;static NfhEpisodeRuntime state;static NfhVisualEpisode visual;
+#define NFH_OBJECT_CACHE 48
+typedef struct { g2dImage *image; int visual_index; unsigned long stamp; } NfhObjectCacheEntry;
+static g2dImage *house[NFH_VIS_MAX_TILES],*woody_frame,*neighbor_frame;
+static int woody_frame_index=-1,neighbor_frame_index=-1;
+static g2dImage *wardrobe_anim_image;
+static int wardrobe_anim_active=0,wardrobe_anim_entering=0;
+static NfhRuntimeInput wardrobe_queued=NFH_RT_NONE;
+static unsigned wardrobe_anim_start=0;
+static NfhObjectCacheEntry object_cache[NFH_OBJECT_CACHE];
+static unsigned long cache_stamp=0,texture_live_bytes=0,texture_peak_bytes=0,texture_decode_peak_bytes=0;
+static int inventory_open,input_errors;
+static int selected=14,active=-1,menu=1,menu_page=0,page_selected=0;static int time_limit_enabled=0;static g2dImage *time_option;static unsigned completed=0;static unsigned best_score[17],best_tricks[17];static int result_choice=1,result_pressed=-1;static g2dImage *result_bg,*result_btn;
+static char load_status[120]="DATA READY";
+static void log_heap(const char *stage);
+static void warm_level_rendering(void);
+static g2dImage *tracked_load_image(const char *path);
+static void free_tracked_image(g2dImage **slot);
+enum { UI_MAIN=0, UI_EPISODES=1, UI_PAUSE=2, UI_CREDITS=3 };
+static g2dImage *ui_bg,*ui_btn,*ui_detail,*ui_brief,*record_digits,*record_blank;
+static int ui_loaded=-1,detail_loaded=-1,menu_choice_down=-1;
+static g2dImage *selector_base,*selector_cards[2],*selector_briefs[2];
+static int selector_cache_status=0;
+static void drop_selector_cache(void);
+static float brief_scroll=0,brief_target=0;
+static int stick_x=0,stick_y=0;
+static g2dImage *prompt_font;
+static g2dImage *game_hud,*game_items1,*game_items2,*game_buttons,*woody_atlas,*neighbor_atlas,*tutorial_art,*game_sign,*game_digits,*game_angry;
+static int start_held=0;
+static int tutorial_art_index=-1;
+static int profile_draw=0;
+static unsigned profile_loads,profile_door_loads;
+static unsigned long long profile_load_us;
+static int player_walking=0,player_facing=-1,neighbor_walking=0,neighbor_facing=-1;
+static unsigned player_anim_tick=0,neighbor_anim_tick=0;
+static float camera_offset_x=0,camera_offset_y=0;
+static g2dImage *load_parity(const char*name,g2dTexFormat fmt){
+ char path[160];snprintf(path,sizeof(path),"assets_converted/parity/%s",name);
+ g2dImage *im=NULL;
+ unsigned long long started=sceKernelGetSystemTimeWide();
+ if(nfh_english){char en[160];snprintf(en,sizeof(en),"assets_converted/parity/en/%s",name);im=g2d_LoadImage(en,fmt);if(im)goto loaded;}
+ im=g2d_LoadImage(path,fmt);
+ loaded:;
+ if(profile_draw){unsigned long long elapsed=sceKernelGetSystemTimeWide()-started;profile_loads++;profile_load_us+=elapsed;if(!strncmp(name,"door_",5))profile_door_loads++;printf("NFH_FRAME_LOAD frame=%u kind=parity name=%s us=%llu\n",state.frame,name,elapsed);}
+ if(!im)printf("NFH_PARITY_ASSET_FAILED %s\n",path);
+ return im;
+}
+static void drop_image(g2dImage **im){if(*im){g2d_FreeImage(*im);*im=NULL;}}
+static void free_menu_art(void){
+ drop_image(&record_digits);drop_image(&record_blank);drop_image(&ui_bg);drop_image(&ui_btn);drop_image(&ui_detail);drop_image(&ui_brief);ui_loaded=detail_loaded=-1;
+}
+static void load_menu_art(void){
+ FILE*f=fopen("runtime_data/episodes/level_peep/scene.json","rb");
+ if(f){strcpy(load_status,"DATA READY - 17 SCENES");fclose(f);}else strcpy(load_status,"DATA MISSING - CWD/APP FOLDER");
+ ui_loaded=-1;
+}
+/* Common atlases are identical in all episodes. Keep this bounded working
+   set across selector and retry; free every level-specific sprite immediately. */
+static void free_level_art(void){
+ drop_image(&woody_sneak_tex);
+ for(int i=0;i<4;i++)drop_image(&pet_sprites[i]);
+ for(int i=0;i<3;i++)drop_image(&peep_actor_sheets[i]);
+ drop_image(&tutorial_art);tutorial_art_index=-1;
+ drop_image(&game_sign);
+}
+static void free_game_art(void){
+ free_level_art();drop_selector_cache();
+ for(int i=0;i<3;i++)drop_image(&source_doors[i]);
+ for(int i=0;i<6;i++)drop_image(&door_anim_tex[i]);
+ drop_image(&prompt_font);drop_image(&game_hud);drop_image(&game_items1);drop_image(&game_items2);drop_image(&game_buttons);
+ drop_image(&woody_atlas);drop_image(&neighbor_atlas);drop_image(&game_digits);drop_image(&game_angry);
+}
+static unsigned long common_atlas_bytes(void){
+ const g2dImage *const common[]={game_hud,game_items1,game_items2,game_buttons,woody_atlas,neighbor_atlas,game_digits,game_angry,prompt_font,source_doors[0],source_doors[1],source_doors[2],door_anim_tex[0],door_anim_tex[1],door_anim_tex[2],door_anim_tex[3],door_anim_tex[4],door_anim_tex[5]};
+ unsigned long n=0;for(unsigned i=0;i<sizeof(common)/sizeof(common[0]);i++){const g2dImage *t=common[i];if(!t)continue;unsigned long px=(unsigned long)t->tw*t->th;n+=t->format==GU_PSM_T8?px+1024:t->format==GU_PSM_T4?px/2+1024:t->format==GU_PSM_4444?px*2:px*4;}
+ return n;
+}
+static void load_game_art(void){
+ if(!game_hud)game_hud=load_parity("ingameui.png",G2D_CLUT8);
+ if(!game_items1)game_items1=load_parity("items1.png",G2D_CLUT8);
+ if(!game_items2)game_items2=load_parity("items2.png",G2D_CLUT8);
+ if(!game_buttons)game_buttons=load_parity("buttons.png",G2D_CLUT8);
+ if(active==14&&!game_sign)game_sign=load_parity("sign.png",G2D_CLUT8);
+ if(!game_digits)game_digits=load_parity("digits.png",G2D_RGBA8888);
+ if(!game_angry)game_angry=load_parity("angrybar.png",G2D_RGBA8888);
+ if(!woody_atlas)woody_atlas=load_parity("woody.png",G2D_CLUT8);
+ if(state.has_neighbor&&!neighbor_atlas)neighbor_atlas=load_parity("neighbor.png",G2D_CLUT8);
+}
+static void tiny_text(int x,int y,const char*s,unsigned color);
+static void img(g2dImage*t,int x,int y,int w,int h){if(t&&w>0&&h>0)g2d_DrawImageExt(t,x,y,w,h,WHITE,0,0,t->w,t->h,0,255,G2D_UP_LEFT);}
+/* Match the fan demo: render original house art at half scale and follow Woody. */
+static float camera_scale=0.50f;
+static float camera_x=0.0f,camera_y=0.0f;
+static int sx(float x){return (int)(x*camera_scale-camera_x);}
+static int sy(float y){return (int)(y*camera_scale-camera_y);}
+static void world_img(g2dImage*t,float x,float y,float w,float h){int x0=sx(x),y0=sy(y),x1=sx(x+w)+1,y1=sy(y+h)+1;img(t,x0,y0,x1-x0,y1-y0);}
+static unsigned long texture_bytes(const g2dImage *im){if(!im)return 0;return (unsigned long)im->tw*(unsigned long)im->th*(im->format==GU_PSM_4444?2u:4u);}
+static void free_tracked_image(g2dImage **slot){if(slot&&*slot){unsigned long b=texture_bytes(*slot);texture_live_bytes=texture_live_bytes>=b?texture_live_bytes-b:0;g2d_FreeImage(*slot);*slot=NULL;}}
+static g2dImage *tracked_load_image(const char *path){unsigned long long started=sceKernelGetSystemTimeWide();g2dImage *im=g2d_LoadImage(path,G2D_RGBA8888);if(profile_draw){unsigned long long elapsed=sceKernelGetSystemTimeWide()-started;profile_loads++;profile_load_us+=elapsed;printf("NFH_FRAME_LOAD frame=%u kind=object name=%s us=%llu\n",state.frame,path,elapsed);}if(im){unsigned long b=texture_bytes(im),decode=(unsigned long)im->tw*(unsigned long)im->th*8u;texture_live_bytes+=b;if(texture_live_bytes>texture_peak_bytes)texture_peak_bytes=texture_live_bytes;if(texture_live_bytes-b+decode>texture_decode_peak_bytes)texture_decode_peak_bytes=texture_live_bytes-b+decode;}return im;}
+static void free_episode_gfx(void){for(int i=0;i<NFH_VIS_MAX_TILES;i++)free_tracked_image(&house[i]);free_tracked_image(&woody_frame);free_tracked_image(&neighbor_frame);free_tracked_image(&wardrobe_anim_image);wardrobe_queued=NFH_RT_NONE;wardrobe_anim_active=0;woody_frame_index=neighbor_frame_index=-1;for(int i=0;i<NFH_OBJECT_CACHE;i++){free_tracked_image(&object_cache[i].image);object_cache[i].visual_index=-1;object_cache[i].stamp=0;}}
+static int load_required_image(g2dImage **slot,const char *path){*slot=tracked_load_image(path);if(!*slot){FILE*f=fopen(path,"rb");if(!f)snprintf(load_status,sizeof(load_status),"FILE MISSING: %.82s",path);else{fclose(f);snprintf(load_status,sizeof(load_status),"IMAGE DECODE/OOM: %.78s",path);}free_episode_gfx();return 0;}return 1;}
+static int load_episode_gfx(void){free_episode_gfx();texture_peak_bytes=texture_live_bytes;texture_decode_peak_bytes=texture_live_bytes;for(int i=0;i<visual.house_count;i++)if(!load_required_image(&house[i],visual.house[i].file))return 0;strncpy(load_status,"DATA READY - HOUSE TILES READY; SPRITES STREAMED",sizeof(load_status)-1);return 1;}
+static g2dImage *get_actor_frame(int neighbor,int index){g2dImage **slot=neighbor?&neighbor_frame:&woody_frame;int *old=neighbor?&neighbor_frame_index:&woody_frame_index;NfhVisualFrame *frames=neighbor?visual.neighbor:visual.woody;int count=neighbor?visual.neighbor_count:visual.woody_count;if(index<0||index>=count)return NULL;if(*old!=index){free_tracked_image(slot);if(!load_required_image(slot,frames[index].file))return NULL;*old=index;}return *slot;}
+#include "idle_empty_v37.h"
+static g2dImage *get_object_image(int vi){if(vi<0||vi>=visual.object_count)return NULL;for(unsigned j=0;j<sizeof(idle_empty_actor_stills)/sizeof(idle_empty_actor_stills[0]);j++)if(!strcmp(visual.objects[vi].still.file,idle_empty_actor_stills[j]))return NULL;for(int i=0;i<NFH_OBJECT_CACHE;i++)if(object_cache[i].image&&object_cache[i].visual_index==vi){object_cache[i].stamp=++cache_stamp;return object_cache[i].image;}int slot=-1;unsigned long oldest=~0ul;for(int i=0;i<NFH_OBJECT_CACHE;i++){if(!object_cache[i].image){slot=i;break;}if(object_cache[i].stamp<oldest){oldest=object_cache[i].stamp;slot=i;}}if(slot<0)return NULL;free_tracked_image(&object_cache[slot].image);object_cache[slot].visual_index=-1;const char*path=visual.objects[vi].still.file;object_cache[slot].image=tracked_load_image(path);if(!object_cache[slot].image){printf("NFH_OBJECT_DECODE_FAIL %s\n",path);return NULL;}object_cache[slot].visual_index=vi;object_cache[slot].stamp=++cache_stamp;return object_cache[slot].image;}
+static void load_timer_preference(void){
+ FILE*f=fopen("runtime_data/timer-v21.cfg","rb");int value=0;if(f){if(fscanf(f,"%d",&value)==1&&(value==0||value==1))time_limit_enabled=value;fclose(f);}
+}
+static void save_timer_preference(void){FILE*f=fopen("runtime_data/timer-v21.cfg","wb");if(f){fprintf(f,"%d\n",time_limit_enabled);fclose(f);}}
+static void save_campaign(void){
+ FILE *f=fopen("runtime_data/campaign-v19.tmp","wb");if(!f)return;
+ int ok=fprintf(f,"NFHC3 %u %d\n",completed,active)>=0;
+ for(int i=0;i<17;i++)if(fprintf(f,"%u %u\n",best_score[i],best_tricks[i])<0)ok=0;
+ if(fclose(f)||!ok)return;
+ if(rename("runtime_data/campaign-v19.tmp","runtime_data/campaign-v19.sav")!=0){
+  remove("runtime_data/campaign-v19.bak");
+  if(rename("runtime_data/campaign-v19.sav","runtime_data/campaign-v19.bak")==0 &&
+   rename("runtime_data/campaign-v19.tmp","runtime_data/campaign-v19.sav")!=0)
+     rename("runtime_data/campaign-v19.bak","runtime_data/campaign-v19.sav");
+ }
+}
+static void load_campaign(void){
+ unsigned c=0;int a=-1;
+ FILE*f=fopen("runtime_data/campaign-v19.sav","rb");if(!f)f=fopen("runtime_data/campaign-v19.bak","rb");
+ if(f){unsigned score[17],tricks[17];int ok=fscanf(f,"NFHC3 %u %d",&c,&a)==2;for(int i=0;i<17&&ok;i++)ok=fscanf(f,"%u %u",&score[i],&tricks[i])==2&&score[i]<=200&&tricks[i]<64;fclose(f);if(ok){memcpy(best_score,score,sizeof(score));memcpy(best_tricks,tricks,sizeof(tricks));completed=c;if(a>=0&&a<17)selected=a;return;}}
+ f=fopen("runtime_data/campaign.sav","rb");if(f){if(fscanf(f,"NFHC2 %u %d",&c,&a)==2){completed=c;if(a>=0&&a<17)selected=a;}fclose(f);}
+}
+static int load_episode(int index){char p[160];FILE*f;if(index<0||index>=17){strcpy(load_status,"BAD EPISODE INDEX");return 0;}printf("NFH_LOAD begin id=%s\n",episode_ids[index]);snprintf(p,sizeof(p),"runtime_data/episodes/%s/scene.json",episode_ids[index]);f=fopen(p,"rb");if(!f){snprintf(load_status,sizeof(load_status),"MISSING: %.95s",p);return 0;}fclose(f);if(!nfh_pc_scene_load(p,&scene)){strncpy(load_status,"INVALID SCENE JSON",sizeof(load_status)-1);printf("NFH_LOAD bad scene %s\n",p);return 0;}printf("NFH_LOAD scene id=%s rooms=%d\n",episode_ids[index],scene.room_count);if(!nfh_pc_scene_validate_routes(&scene)){strncpy(load_status,"SCENE ROUTES INVALID",sizeof(load_status)-1);return 0;}snprintf(p,sizeof(p),"runtime_data/episodes/%s/gameplay.json",episode_ids[index]);f=fopen(p,"rb");if(!f){snprintf(load_status,sizeof(load_status),"MISSING: %.95s",p);return 0;}fclose(f);if(!nfh_gameplay_load(p,&gameplay)||gameplay.room_count!=scene.room_count||!nfh_runtime_init(&state,&gameplay,&scene)){strncpy(load_status,"GAMEPLAY JSON INVALID",sizeof(load_status)-1);printf("NFH_LOAD bad gameplay %s\n",p);return 0;}if(gameplay.min_quota<1){strcpy(load_status,"NO EPISODE QUOTA");return 0;}printf("NFH_LOAD gameplay tricks=%d recipes=%d\n",gameplay.trick_count,gameplay.recipe_count);snprintf(p,sizeof(p),"runtime_data/episodes/%s/visuals.json",episode_ids[index]);f=fopen(p,"rb");if(!f){snprintf(load_status,sizeof(load_status),"MISSING: %.95s",p);return 0;}fclose(f);if(!nfh_visual_load(p,&visual)||strcmp(visual.id,episode_ids[index])||visual.world_w!=scene.world_size.x||visual.world_h!=scene.world_size.y){strncpy(load_status,"VISUAL MANIFEST INVALID",sizeof(load_status)-1);printf("NFH_LOAD bad visuals %s\n",p);return 0;}camera_scale=0.50f;printf("NFH_CAMERA follow scale=%.3f world=%dx%d\n",camera_scale,visual.world_w,visual.world_h);printf("NFH_LOAD visuals tiles=%d objects=%d woody=%d neighbor=%d\n",visual.house_count,visual.object_count,visual.woody_count,visual.neighbor_count);printf("NFH_LOAD textures begin\n");free_menu_art();free_level_art();drop_image(&result_bg);drop_image(&result_btn);printf("NFH_COMMON_CACHE bytes=%lu\n",common_atlas_bytes());int gfx_ok=load_episode_gfx();if(!gfx_ok&&!strncmp(load_status,"IMAGE DECODE/OOM",16)&&common_atlas_bytes()){free_game_art();printf("NFH_COMMON_CACHE evicted for low memory\n");gfx_ok=load_episode_gfx();}if(!gfx_ok){printf("NFH_LOAD textures failed: %s\n",load_status);load_menu_art();return 0;}state.time_limit_on=time_limit_enabled;state.animate_doors=1;int entry=nfh_runtime_start_entry(&state,&gameplay,&scene);printf("NFH_ENTRY_BEGIN episode=%s room=%d x=%.0f auto=%d npc_room=%d npc_x=%.0f\n",episode_ids[index],state.room,state.x,entry,state.neighbor_room,state.neighbor_x);active=index;menu=0;inventory_open=0;camera_offset_x=camera_offset_y=0;player_walking=neighbor_walking=0;player_anim_tick=neighbor_anim_tick=0;load_game_art();warm_level_rendering();log_heap("after-scene");printf("NFH_RUNTIME_READY id=%s rooms=%d tricks=%d recipes=%d house_tiles=%d object_art=%d neighbor_frames=%d unsupported=%d tex_live=%lu tex_peak=%lu tex_decode_peak_est=%lu object_lru=%d\n",episode_ids[index],scene.room_count,episode_tricks[active],gameplay.recipe_count,visual.house_count,visual.object_count,visual.neighbor_count,state.unsupported_tricks,texture_live_bytes,texture_peak_bytes,texture_decode_peak_bytes,NFH_OBJECT_CACHE);return 1;}
+static unsigned glyph3(char c){switch(c){case 'A':return 0x5BEA;case 'B':return 0x3AEB;case 'C':return 0x624E;case 'D':return 0x3B6B;case 'E':return 0x72CF;case 'F':return 0x12CF;case 'G':return 0x6B4E;case 'H':return 0x5BED;case 'I':return 0x7497;case 'J':return 0x2B24;case 'K':return 0x5AED;case 'L':return 0x7249;case 'M':return 0x5BFD;case 'N':return 0x5FFD;case 'O':return 0x2B6A;case 'P':return 0x12EB;case 'Q':return 0x6F6A;case 'R':return 0x5AEB;case 'S':return 0x388E;case 'T':return 0x2497;case 'U':return 0x7B6D;case 'V':return 0x2B6D;case 'W':return 0x5FED;case 'X':return 0x5AAD;case 'Y':return 0x24AD;case 'Z':return 0x72A7;case '0':return 0x7B6F;case '1':return 0x749A;case '2':return 0x72A3;case '3':return 0x38A3;case '4':return 0x49ED;case '5':return 0x38CF;case '6':return 0x2ACE;case '7':return 0x24A7;case '8':return 0x2AAA;case '9':return 0x39AA;case '_':return 0x7000;case '-':return 0x01C0;default:return 0;}}
+static void tiny_text(int x,int y,const char*s,unsigned color){for(;*s;s++,x+=4){unsigned b=glyph3((*s>='a'&&*s<='z')?(char)(*s-'a'+'A'):*s);for(int row=0;row<5;row++)for(int col=0;col<3;col++)if(b&(1u<<(row*3+col)))g2d_DrawRectFilled(x+col,y+row,1,1,color,255);}}
+static float clampf(float x,float lo,float hi){return x<lo?lo:x>hi?hi:x;}
+static void crop(g2dImage*t,int x,int y,int w,int h,int srcx,int srcy,int srcw,int srch){
+ if(t&&w>0&&h>0)g2d_DrawImageExt(t,x,y,w,h,WHITE,srcx,srcy,srcw,srch,0,255,G2D_UP_LEFT);
+}
+static void switch_menu_page(int page){
+ menu_page=page;page_selected=0;menu_choice_down=-1;brief_scroll=brief_target=0;
+}
+/* Lossless crop atlases for 17 cards, two palettes for briefings.
+   Cache reused across menus and levels; existing low-memory path evicts it. */
+static void drop_selector_cache(void){
+ drop_image(&selector_base);for(int i=0;i<2;i++){drop_image(&selector_cards[i]);drop_image(&selector_briefs[i]);}selector_cache_status=0;
+}
+static int ensure_selector_cache(void){
+ if(selector_cache_status)return selector_cache_status>0;
+ unsigned long long started=sceKernelGetSystemTimeWide();unsigned long bytes=0;
+ selector_base=load_parity("detail_0.png",G2D_RGBA8888);
+ for(int i=0;i<2;i++){
+  char path[48];snprintf(path,sizeof(path),"selector_cards_%d.png",i);selector_cards[i]=load_parity(path,G2D_RGBA8888);
+  snprintf(path,sizeof(path),"selector_briefs_%d.png",i);selector_briefs[i]=load_parity(path,G2D_CLUT8);
+ }
+ if(!selector_base||!selector_cards[0]||!selector_cards[1]||!selector_briefs[0]||!selector_briefs[1]){drop_selector_cache();selector_cache_status=-1;printf("NFH_SELECTOR_CACHE fallback\n");return 0;}
+ bytes=texture_bytes(selector_base);
+ for(int i=0;i<2;i++)bytes+=texture_bytes(selector_cards[i])+(unsigned long)selector_briefs[i]->tw*selector_briefs[i]->th+1024;
+ selector_cache_status=1;
+ printf("NFH_SELECTOR_CACHE ready bytes=%lu elapsed_us=%llu\n",bytes,sceKernelGetSystemTimeWide()-started);return 1;
+}
+static void draw_selector_detail(int ep){
+ int cp=ep/12,ci=ep%12,cx=(ci%3)*156+1,cy=(ci/3)*110+1;
+ img(selector_base,240,0,240,272);
+ crop(selector_cards[cp],253,29,154,99,cx,cy,154,99);
+ crop(selector_cards[cp],300,242,19,6,cx,cy+101,19,6);
+}
+static void draw_selector_brief(int ep){
+ int bp=ep/9,bi=ep%9,cx=(bi%3)*159+1,cy=(bi/3)*142+1;
+ crop(selector_briefs[bp],253,129,157,80,cx,cy+(int)brief_scroll,157,80);
+}
+static void ensure_menu_art(void){
+ if(ui_loaded!=menu_page){
+  free_menu_art();ui_loaded=menu_page;
+  switch(menu_page){
+   case UI_MAIN:ui_bg=load_parity("main.png",G2D_RGBA8888);ui_btn=load_parity("main_buttons.png",G2D_RGBA8888);break;
+   case UI_EPISODES:ui_bg=load_parity("selector.png",G2D_RGBA8888);ui_btn=load_parity("icons.png",G2D_RGBA8888);ensure_selector_cache();record_digits=load_parity("record_digits.png",G2D_RGBA8888);record_blank=load_parity("record_blank.png",G2D_RGBA8888);break;
+   case UI_PAUSE:ui_bg=load_parity("pause.png",G2D_RGBA8888);ui_btn=load_parity("pause_buttons.png",G2D_RGBA8888);break;
+   case UI_CREDITS:ui_bg=load_parity("credits.png",G2D_RGBA8888);break;
+  }
+ }
+ int ep=menu_page==UI_PAUSE?active:selected;
+ if((menu_page==UI_PAUSE||menu_page==UI_EPISODES)&&ep>=0&&ep<17&&detail_loaded!=ep){
+  drop_image(&ui_detail);drop_image(&ui_brief);detail_loaded=ep;brief_scroll=brief_target=0;
+  if(menu_page!=UI_EPISODES||selector_cache_status!=1){
+    char file[40];snprintf(file,sizeof(file),"detail_%d.png",ep);ui_detail=load_parity(file,G2D_RGBA8888);
+    snprintf(file,sizeof(file),"brief_%d.png",ep);ui_brief=load_parity(file,G2D_RGBA8888);
+  }
+ }
+}
+static int slot_for(int ep){for(int i=0;i<17;i++)if(episode_order[i]==ep)return i;return 0;}
+static int grid_move(int ep,int dx,int dy){
+ int a=slot_for(ep),best=a;int x=episode_slots[a][0],y=episode_slots[a][1],score=100000;
+ for(int i=0;i<17;i++){
+  if(i==a)continue;
+  int xx=episode_slots[i][0]-x,yy=episode_slots[i][1]-y;
+  if(dx){if(yy||xx*dx<=0)continue;int k=abs(xx);if(k<score){best=i;score=k;}}
+  else {if(yy*dy<=0)continue;int k=abs(yy)*100+abs(xx);if(k<score){best=i;score=k;}}
+ }
+ return episode_order[best];
+}
+static void draw_menu_choice(int index,int x,int y){
+ int st=page_selected==index?(menu_choice_down==index?2:1):0;
+ crop(ui_btn,x,y,150,24,st*150,index*24,150,24);
+}
+static void hud_number(int,int,const char*,int);
+static int menu_profile_ep=-1,menu_profile_page=-1;
+static void draw_menu(void){
+ int change=(menu_profile_page!=menu_page||menu_profile_ep!=selected);unsigned long long begin=sceKernelGetSystemTimeWide();
+ ensure_menu_art();unsigned long long art_us=sceKernelGetSystemTimeWide()-begin;g2d_Clear(BLACK);
+ if(menu_page==UI_MAIN){
+  img(ui_bg,0,0,480,272);
+  for(int i=0;i<3;i++)draw_menu_choice(i,173,130+i*25);
+  if(!time_option)time_option=load_parity("time_option.png",G2D_RGBA8888);crop(time_option,148,211,200,20,0,time_limit_enabled?20:0,200,20);
+ }else if(menu_page==UI_EPISODES||menu_page==UI_PAUSE){
+  img(ui_bg,0,0,menu_page==UI_PAUSE?240:480,272);
+  int ep=menu_page==UI_PAUSE?active:selected;
+  if(ep>=0&&ep<17){
+   if(menu_page==UI_EPISODES&&selector_cache_status==1)draw_selector_detail(ep);else img(ui_detail,240,0,240,272);
+   if(best_score[ep]||best_tricks[ep]){
+    if(!record_digits)record_digits=load_parity("record_digits.png",G2D_RGBA8888);
+    if(!record_blank)record_blank=load_parity("record_blank.png",G2D_RGBA8888);
+    crop(record_blank,262,237,97,14,0,0,97,14);
+    char rec[24];const char*symbols="0123456789%/";
+    for(int q=0;q<2;q++){if(q)snprintf(rec,sizeof(rec),"%u%%",best_score[ep]);else snprintf(rec,sizeof(rec),"%u/%d",best_tricks[ep],episode_tricks[ep]);
+     int len=strlen(rec);for(int i=0;i<len;i++){const char*c=strchr(symbols,rec[i]);if(c)crop(record_digits,(q?353:319)-(len-i)*6,237,7,12,(c-symbols)*7,0,7,12);}
+    }
+   }
+   int max=(nfh_english?brief_heights_en[ep]:brief_heights[ep])-80;if(max<0)max=0;
+   if(abs(stick_y)>65)brief_target=clampf(brief_target-clampf(stick_y,-10,10),0,max);
+   if(fabsf(brief_scroll-brief_target)<1)brief_scroll=brief_target;else brief_scroll+=(brief_target-brief_scroll)*0.8f;
+   if(menu_page==UI_EPISODES&&selector_cache_status==1)draw_selector_brief(ep);else crop(ui_brief,253,129,157,80,0,(int)brief_scroll,157,80);
+   if(menu_page==UI_EPISODES){
+    int done=0;
+    for(int i=0;i<17;i++)if(completed&(1u<<episode_order[i])){
+     done++;int completed_ep=episode_order[i],cell=completed_ep*3+1;
+     crop(ui_btn,episode_slots[i][0],episode_slots[i][1],40,29,(cell%6)*40,(cell/6)*29,40,29);
+    }
+    int slot=slot_for(ep),cell=ep*3+(menu_choice_down==ep?2:1);
+    crop(ui_btn,episode_slots[slot][0],episode_slots[slot][1],40,29,(cell%6)*40,(cell/6)*29,40,29);
+    int x=episode_slots[slot][0],y=episode_slots[slot][1];unsigned sel=G2D_RGB(248,220,85);
+    g2d_DrawRectFilled(x,y,40,1,sel,255);g2d_DrawRectFilled(x,y+28,40,1,sel,255);
+    g2d_DrawRectFilled(x,y,1,29,sel,255);g2d_DrawRectFilled(x+39,y,1,29,sel,255);
+    for(int i=0;i<17;i++)if(completed&(1u<<episode_order[i])){
+      int x0=episode_slots[i][0]+27,y0=episode_slots[i][1]+2;
+      g2d_DrawRectFilled(x0,y0,10,10,G2D_RGB(17,80,49),255);
+      g2d_DrawRectFilled(x0+2,y0+5,2,2,WHITE,255);g2d_DrawRectFilled(x0+3,y0+6,2,2,WHITE,255);
+      g2d_DrawRectFilled(x0+5,y0+4,2,3,WHITE,255);g2d_DrawRectFilled(x0+7,y0+2,1,3,WHITE,255);
+    }
+    char count[10];snprintf(count,sizeof(count),"%d/17",done);int px=226-(int)strlen(count)*8;
+    for(const char*c=count;*c;c++,px+=8){
+      unsigned bits=*c=='/'?0x12A4:glyph3(*c);for(int row=0;row<5;row++)for(int col=0;col<3;col++)if(bits&(1u<<(row*3+col)))g2d_DrawRectFilled(px+2*col,3+2*row,2,2,WHITE,255);
+    }
+    g2d_DrawRectFilled(175,16,52,3,G2D_RGB(65,91,91),255);
+    if(done)g2d_DrawRectFilled(175,16,52*done/17,3,G2D_RGB(125,225,157),255);
+   }
+  }
+  if(menu_page==UI_PAUSE){for(int i=0;i<4;i++)draw_menu_choice(i,74,77+i*25);crop(game_buttons,395,250,23,23,23,0,23,23);}
+ }else img(ui_bg,0,0,480,272);
+ if(!ui_bg)tiny_text(8,252,load_status,0xFF80D0FF);
+ g2d_Flip(G2D_VSYNC);
+ if(change)printf("NFH_MENU_PROFILE page=%d episode=%d art_us=%llu first_frame_us=%llu cache=%d completed=%u\n",menu_page,selected,art_us,sceKernelGetSystemTimeWide()-begin,selector_cache_status,completed&0x1ffffu);
+ menu_profile_page=menu_page;menu_profile_ep=selected;
+}
+static void update_camera(void){
+ if(state.room<0||state.room>=scene.room_count)return;
+ const NfhPcRoom*r=&scene.rooms[state.room];float px=state.x;
+ const NfhDoorTransit*t=&state.player_door;
+ float world_x=r->offset.x+px,world_y=r->offset.y+r->path_start.y;
+ int in_door=t->left>0&&t->from>=0&&t->from<scene.room_count;
+ if(in_door){
+  const NfhPcRoom*source=&scene.rooms[t->from];NfhGpiPoint hp;const NfhPcEntity*q=&source->neighbors[t->route];
+  if(nfh_runtime_find_hotspot(&gameplay,q->door_in,"woody",&hp)){
+   /* Original demo: horizontal camera approaches the destination every
+      vblank (0.95 retention), vertical waits until destination frame 10
+      then approaches it with 0.92 retention. Both sprites share the clock. */
+   const int elapsed=t->total-t->left,vertical=t->src_kind==2;
+   int camera_frames=vertical?elapsed-50:elapsed;if(camera_frames<0)camera_frames=0;
+   float distance=1.0f-powf(vertical?0.92f:0.95f,(float)camera_frames);
+   const float source_x=source->offset.x+hp.x,source_y=source->offset.y+source->path_start.y;
+   world_x=source_x+(world_x-source_x)*distance;world_y=source_y+(world_y-source_y)*distance;
+  }
+ }
+ float wx=world_x*camera_scale-53.0f;
+ float wy=world_y*camera_scale-44.0f;
+ float max_x=visual.world_w*camera_scale-480.0f,max_y=visual.world_h*camera_scale-221.0f;
+ if(max_x<0)max_x=0;if(max_y<0)max_y=0;
+ int x=stick_x,y=stick_y;if(state.phase!=NFH_RT_PLAYING||menu||state.entry_active){x=y=0;}
+ if(abs(x)<=65&&abs(y)<=65)x=y=0;
+ if(fabsf(camera_offset_x-x)<1)camera_offset_x=x;else camera_offset_x+=(x-camera_offset_x)*0.35f;
+ if(fabsf(camera_offset_y-y)<1)camera_offset_y=y;else camera_offset_y+=(y-camera_offset_y)*0.35f;
+ float tx=clampf(clampf(wx-186,0,max_x)+camera_offset_x,0,max_x);
+ float ty=clampf(clampf(wy-110,0,max_y)+camera_offset_y,0,max_y);
+ if(state.entry_active){/* Original intro camera extra eases from -limits to zero, 10 px/vblank. */tx=clampf(tx+fminf(0.0f,-max_x+state.entry_elapsed*10.0f),0,max_x);ty=clampf(ty+fminf(0.0f,-max_y+state.entry_elapsed*10.0f),0,max_y);}
+ if(state.frame<=1||in_door){camera_x=tx;camera_y=ty;}
+ else {camera_x+=fabsf(tx-camera_x)<0.25f?tx-camera_x:(tx-camera_x)*0.25f;camera_y+=fabsf(ty-camera_y)<0.25f?ty-camera_y:(ty-camera_y)*0.25f;}
+ camera_x=clampf(camera_x,0,max_x);camera_y=clampf(camera_y,0,max_y);
+}
+static void draw_house(void){for(int i=0;i<visual.house_count;i++){NfhVisualFrame*f=&visual.house[i];world_img(house[i],f->x,f->y,f->w,f->h);}}
+static int wardrobe_room(void){for(int i=0;i<scene.room_count;i++)if(!strcmp(scene.rooms[i].id,"anc"))return i;return -1;}
+static int near_wardrobe(void){int room=wardrobe_room();NfhGpiPoint p;if(room<0||state.room!=room||!nfh_runtime_find_hotspot(&gameplay,"anc/wardrobe","woody",&p))return 0;float d=state.x-p.x;if(d<0)d=-d;return d<=48;}
+static void start_wardrobe_animation(int entering){
+ if(!wardrobe_anim_image)wardrobe_anim_image=tracked_load_image("assets_converted/parity/wardrobe_anim.png");
+ wardrobe_anim_active=wardrobe_anim_image!=NULL;wardrobe_anim_entering=entering;wardrobe_anim_start=state.frame;wardrobe_queued=NFH_RT_NONE;
+ printf("NFH_WARDROBE start entering=%d frame=%u loaded=%d\n",entering,state.frame,wardrobe_anim_active);
+}
+static void update_wardrobe_animation(void){
+ if(wardrobe_anim_active&&(state.frame-wardrobe_anim_start>=100||state.room!=wardrobe_room())){
+   wardrobe_anim_active=0;printf("NFH_WARDROBE end frame=%u hidden=%d\n",state.frame,state.hidden);
+ }
+}
+static void draw_wardrobe_animation(void){
+ if(!wardrobe_anim_active||!wardrobe_anim_image)return;
+ unsigned step=(state.frame-wardrobe_anim_start)/5;if(step>=20)return;
+ int fi=wardrobe_anim_entering?(int)step:19-(int)step,room=wardrobe_room();if(room<0)return;
+ const short *f=wardrobe_frames[fi];const NfhPcRoom *r=&scene.rooms[room];
+ crop(wardrobe_anim_image,sx(r->offset.x+f[4]),sy(r->offset.y+f[5]),f[2],f[3],f[0],f[1],f[2],f[3]);
+}
+static void wardrobe_autotest_tick(void){
+#ifdef NFH_AUTOTEST_WARDROBE
+ static int phase=0;
+ if(active!=8)return;
+ if(phase==0&&state.frame==30){int r=wardrobe_room();if(r>=0){state.room=r;state.x=386;state.hidden=0;if(near_wardrobe()){int old=state.hidden;nfh_runtime_step(&state,&gameplay,&scene,NFH_RT_INTERACT);if(state.hidden!=old)start_wardrobe_animation(old?0:1);printf("NFH_WARDROBE_TEST enter frame=%u hidden=%d\n",state.frame,state.hidden);}phase=1;}}
+ else if(phase==1&&state.frame==90){if(near_wardrobe()){int old=state.hidden;nfh_runtime_step(&state,&gameplay,&scene,NFH_RT_INTERACT);if(state.hidden!=old)start_wardrobe_animation(old?0:1);printf("NFH_WARDROBE_TEST leave frame=%u hidden=%d\n",state.frame,state.hidden);}phase=2;}
+#endif
+}
+static void draw_room_objects(int foreground){for(int room=0;room<scene.room_count;room++){const NfhPcRoom*r=&scene.rooms[room];float ox=(float)r->offset.x,oy=(float)r->offset.y;for(int i=0;i<r->object_count;i++){/* Author-defined layer 1 props sit behind an active door; layer 2+ remain in front. */if((r->objects[i].has_layer&&r->objects[i].layer>=2)!=foreground)continue;if(wardrobe_anim_active&&!strcmp(r->objects[i].name,"anc/wardrobe"))continue;
+ if((active==8||active==12)&&state.peep_wait>0&&((state.peep_anim==1||state.peep_anim==2)&&!strcmp(r->objects[i].name,"lir/sofa")))continue;int base=nfh_gameplay_find_object(&gameplay,r->objects[i].name);int effective=(base>=0&&state.active_object[base]>=0)?state.active_object[base]:base;const char*id=effective>=0?gameplay.objects[effective].id:r->objects[i].name;if(active==14&&strstr(id,"/sign"))continue;
+  if(base>=0&&strstr(r->objects[i].name,"/ark_dummy")&&!state.opened[base])continue;
+  int vi=nfh_visual_find_object(&visual,id);if(vi<0)continue;NfhVisualFrame*f=&visual.objects[vi].still;int x=sx(ox+f->x),y=sy(oy+f->y),w=(int)(f->w*camera_scale),h=(int)(f->h*camera_scale);if(x+w<=0||x>=480||y+h<=0||y>=272)continue;g2dImage *sprite=get_object_image(vi);if(!sprite)continue;img(sprite,x,y,w,h);}}}
+static void draw_dynamic_objects(void){
+ for(int i=0;i<gameplay.object_count;i++)if(state.dynamic_object[i]){
+  int oi=state.active_object[i]>=0?state.active_object[i]:i;
+  int vi=nfh_visual_find_object(&visual,gameplay.objects[oi].id);if(vi<0)continue;
+  const char*id=gameplay.objects[i].id;const char*slash=strchr(id,'/');if(!slash)continue;
+  for(int j=0;j<scene.room_count;j++)if(strlen(scene.rooms[j].id)==(size_t)(slash-id)&&!strncmp(scene.rooms[j].id,id,slash-id)){
+   NfhVisualFrame*f=&visual.objects[vi].still;const NfhPcRoom*r=&scene.rooms[j];g2dImage*img0=get_object_image(vi);if(img0)img(img0,sx(r->offset.x+f->x),sy(r->offset.y+f->y),(int)(f->w*camera_scale),(int)(f->h*camera_scale));break;
+  }
+ }
+}
+static void draw_recipe_results(void){for(int ri=0;ri<gameplay.recipe_count;ri++){if(!state.recipe_ready[ri]&&!state.recipe_triggered[ri])continue;
+ if(!state.floor_placed[ri]&&(!strcmp(gameplay.recipes[ri].target,"lir/sofa_fartbag")||!strcmp(gameplay.recipes[ri].target,"lir/sofa_broken")))continue; /* Base furniture is drawn once, or is part of the seated NPC sprite. */if(state.floor_placed[ri]&&state.recipe_triggered[ri])continue;int vi=nfh_visual_find_object(&visual,gameplay.recipes[ri].target);if(vi<0)continue;g2dImage *sprite=get_object_image(vi);if(!sprite)continue;const char*slash=strchr(gameplay.recipes[ri].target,'/');if(!slash)continue;char room_id[NFH_GPI_NAME_MAX];size_t n=(size_t)(slash-gameplay.recipes[ri].target);if(n>=sizeof(room_id))continue;memcpy(room_id,gameplay.recipes[ri].target,n);room_id[n]=0;int room=-1;for(int j=0;j<scene.room_count;j++)if(!strcmp(scene.rooms[j].id,room_id)){room=j;break;}if(room<0)continue;NfhVisualFrame*f=&visual.objects[vi].still;NfhPcRoom*r=&scene.rooms[room];int x=sx(r->offset.x+f->x+(state.floor_placed[ri]?state.floor_placed_x[ri]:0)),y=sy(r->offset.y+f->y+(state.floor_placed[ri]?r->path_start.y-10:0)),w=(int)(f->w*camera_scale),h=(int)(f->h*camera_scale);img(sprite,x,y,w,h);}}
+static int visual_door_kind(const char*id){
+ int oi=nfh_gameplay_find_object(&gameplay,id);if(oi<0)return -1;const char*gfx=gameplay.objects[oi].gfx;
+ if(strstr(gfx,"doorleft"))return 0;if(strstr(gfx,"doorright"))return 1;if(strstr(gfx,"doorback"))return 2;return -1;
+}
+static void play_door_frame_sound(const NfhDoorTransit*t,int actor){
+ if(t->left<=0)return;
+ int elapsed=t->total-t->left;if(elapsed%5)return;int i=elapsed/5;
+ for(int source=1;source>=0;--source){
+  int k=(source?t->src_kind:t->dst_kind)*2+actor;if(k<0||k>=6)continue;const DoorPack*p=&door_packs[k];
+  if(i<0||i>=(source?p->enter_n:p->leave_n))continue;
+  int snd=(source?p->enter_sfx:p->leave_sfx)[i];
+  if(snd>=0){sfx_play(snd);printf("NFH_DOOR_SFX actor=%s source=%d frame=%d id=%d\n",actor?"neighbor":"woody",source,i,snd);}
+ }
+}
+/* Identify ownership without drawing: static doors must all be drawn first,
+   then layer-1 furniture, then both animated endpoints, then foreground art. */
+static int door_endpoint(const NfhDoorTransit*t,int room,const char*name){
+ if(t->left<=0||t->from<0||t->from>=scene.room_count||t->route<0||t->route>=scene.rooms[t->from].neighbor_count)return 0;
+ const NfhPcEntity*q=&scene.rooms[t->from].neighbors[t->route];
+ if(room==t->from&&!strcmp(name,q->door_in))return 1;
+ if(room==t->to&&!strcmp(name,q->door_out))return 2;
+ return 0;
+}
+static int active_door(const NfhDoorTransit*t,int room,const char*name,int actor){
+ int endpoint=door_endpoint(t,room,name);
+ if(!endpoint)return 0;
+ int leaving=endpoint==1;
+ int kind=leaving?t->src_kind:t->dst_kind;int pk=kind*2+actor;if(pk<0||pk>=6)return 0;
+ if(!door_anim_tex[pk])door_anim_tex[pk]=load_parity(door_packs[pk].name,G2D_RGBA8888);
+ if(!door_anim_tex[pk])return 0;
+ const DoorPack*pack=&door_packs[pk];int index=nfh_runtime_door_frame(t,leaving);
+ int n=leaving?pack->enter_n:pack->leave_n;const unsigned char*seq=leaving?pack->enter:pack->leave;
+ if(index>=n)index=n-1;if(index<0)index=0;
+ const DoorFrame*f=&pack->frames[seq[index]];const NfhPcRoom*r=&scene.rooms[room];
+ for(int j=0;j<r->door_count;j++)if(!strcmp(r->doors[j].name,name)){
+  const NfhPcEntity*door=&r->doors[j];crop(door_anim_tex[pk],sx(r->offset.x+door->position.x+f->ox),sy(r->offset.y+door->position.y+f->oy),f->w,f->h,f->sx,f->sy,f->w,f->h);return 1;
+ }return 0;
+}
+static const char*static_door_files[]={"room_doorleft.png","room_doorright.png","room_doorback.png"};
+static void draw_demo_doors(int active_pass){
+ for(int r=0;r<scene.room_count;r++)for(int i=0;i<scene.rooms[r].door_count;i++){
+  const NfhPcEntity*door=&scene.rooms[r].doors[i];int kind=visual_door_kind(door->name);if(kind<0||kind>=3)continue;
+  int pe=door_endpoint(&state.player_door,r,door->name),ne=door_endpoint(&state.neighbor_door,r,door->name);
+  if(active_pass){if(pe)active_door(&state.player_door,r,door->name,0);else if(ne)active_door(&state.neighbor_door,r,door->name,1);continue;}
+  if(pe||ne)continue;
+  if(!source_doors[kind])source_doors[kind]=load_parity(static_door_files[kind],G2D_RGBA8888);
+  const short*f=source_door_rects[kind];const NfhPcRoom*room=&scene.rooms[r];g2dImage*t=source_doors[kind];
+  if(t)img(t,sx(room->offset.x+door->position.x+f[0]),sy(room->offset.y+door->position.y+f[1]),(int)((t->w+1)*camera_scale),(int)((t->h+1)*camera_scale));
+ }
+}
+/* All normal door transit atlases and initial room art are preloaded before
+   the first rendered game frame. These exact-color common textures survive
+   retries/selector changes and are evicted by the existing OOM recovery. */
+static void warm_level_rendering(void){
+ unsigned long long started=sceKernelGetSystemTimeWide();
+ unsigned kinds=0;int doors=0,objects=0;
+ for(int r=0;r<scene.room_count;r++)for(int i=0;i<scene.rooms[r].door_count;i++){int k=visual_door_kind(scene.rooms[r].doors[i].name);if(k>=0&&k<3)kinds|=1u<<k;}
+ for(int k=0;k<3;k++)if(kinds&(1u<<k)){
+  if(!source_doors[k])source_doors[k]=load_parity(static_door_files[k],G2D_RGBA8888);
+  for(int a=0;a<=state.has_neighbor;a++){int n=k*2+a;if(!door_anim_tex[n])door_anim_tex[n]=load_parity(door_packs[n].name,G2D_RGBA8888);doors+=door_anim_tex[n]!=NULL;}
+ }
+ for(int r=0;r<scene.room_count;r++)for(int i=0;i<scene.rooms[r].object_count;i++){
+  const char *name=scene.rooms[r].objects[i].name;int base=nfh_gameplay_find_object(&gameplay,name);
+  int effective=(base>=0&&state.active_object[base]>=0)?state.active_object[base]:base;
+  int vi=nfh_visual_find_object(&visual,effective>=0?gameplay.objects[effective].id:name);
+  if(vi>=0&&get_object_image(vi))objects++;
+ }
+ if(!prompt_font)prompt_font=load_parity("prompt_font.png",G2D_RGBA8888);
+ if(active==8||active==12)for(int p=0;p<3;p++){static const char *f[]={"npc_sofa.png","npc_sofa1.png","npc_binoculars.png"};if(!peep_actor_sheets[p])peep_actor_sheets[p]=load_parity(f[p],G2D_CLUT8);}
+ printf("NFH_PREWARM episode=%s door_packs=%d room_objects=%d common_bytes=%lu tracked_bytes=%lu elapsed_us=%llu\n",episode_ids[active],doors,objects,common_atlas_bytes(),texture_live_bytes,sceKernelGetSystemTimeWide()-started);
+}
+static void draw_pets(void){
+ static const char *files[]={"chili_sleep.png","chili_bark1.png","dog_sleep.png","dog_bark1.png"};
+ static const short *rects[]={chili_sleep,chili_bark1,dog_sleep,dog_bark1};
+ for(int r=0;r<scene.room_count;r++){const NfhPcRoom*room=&scene.rooms[r];for(int j=0;j<room->actor_count;j++){const NfhPcEntity*a=&room->actors[j];
+  if(!strcmp(a->name,"aux")&&!strcmp(gameplay.id,"level_art")){
+   int aux=nfh_gameplay_find_object(&gameplay,"aux");if(aux>=0&&state.active_object[aux]<0){
+    int vi=nfh_visual_find_object(&visual,"bal/dove_tied");if(vi>=0){NfhVisualFrame*f=&visual.objects[vi].still;img(get_object_image(vi),sx(room->offset.x+f->x),sy(room->offset.y+f->y),(int)(f->w*camera_scale),(int)(f->h*camera_scale));}
+   }continue;
+  }
+  int base=!strcmp(a->name,"chili")?0:!strcmp(a->name,"dog")?2:-1;if(base<0)continue;
+  int k=base+(state.pet_alarm_room==r&&state.pet_alarm_frames>0);const short*f=rects[k];
+  if(!pet_sprites[k])pet_sprites[k]=load_parity(files[k],G2D_RGBA8888);
+  int fi=(state.frame/5)%f[5];
+  crop(pet_sprites[k],sx(room->offset.x+a->position.x+f[0]),sy(room->offset.y+a->position.y+f[1]),(int)(f[2]*camera_scale),(int)(f[3]*camera_scale),(fi%f[4])*f[6],(fi/f[4])*f[7],f[6],f[7]);
+ }}
+}
+static void draw_player(void){
+ if(state.hidden||wardrobe_anim_active||state.player_door.left||!woody_atlas)return;
+ const NfhPcRoom*r=&scene.rooms[state.room];
+ if(player_walking&&state.sneaking){
+  if(!woody_sneak_tex)woody_sneak_tex=load_parity("woody_sneak.png",G2D_RGBA8888);
+  if(woody_sneak_tex){const short*f=woody_sneak_frames[(player_facing<0?11:0)+(player_anim_tick/5)%11];
+   crop(woody_sneak_tex,sx(r->offset.x+state.x+f[4]),sy(r->offset.y+r->path_start.y+f[5]),f[2],f[3],f[0],f[1],f[2],f[3]);return;}
+ }
+ static const int idle_r[]={35,36,36,37,37,36,36,35},idle_l[]={41,41,42,42,43,43,42,42};int fi=player_walking?(player_facing<0?24:8)+(player_anim_tick/(state.sneaking?10:5))%8:(player_facing<0?idle_l:idle_r)[(player_anim_tick/5)%8];
+ const short*f=woody_anim_frames[fi];
+ float wx=(r->offset.x+state.x)*camera_scale-53,wy=(r->offset.y+r->path_start.y)*camera_scale-44;
+ crop(woody_atlas,(int)(wx+f[4]-179-camera_x),(int)(wy+f[5]-165-camera_y),f[2],f[3],f[0],f[1],f[2],f[3]);
+}
+static void draw_neighbor(void){
+ if(state.npc_sleeping||state.neighbor_door.left||!state.has_neighbor||!neighbor_atlas||state.neighbor_room<0||state.neighbor_room>=scene.room_count)return;
+ if((active==8||active==12)&&state.peep_anim&&state.peep_wait>0){
+  int kind=state.peep_anim,pack=kind==4?3:kind;
+  const unsigned char *order=NULL;const short (*frames)[7]=NULL;int count=0,px=0,py=0;
+  if(kind==1){order=peep_sofa_sitcycle;count=sizeof(peep_sofa_sitcycle);frames=peep_sofa_frames;px=2;py=-53;}
+  else if(kind==2){order=peep_sofa1_neighbour_surprise;count=sizeof(peep_sofa1_neighbour_surprise);frames=peep_sofa1_frames;px=2;py=-53;}
+  else {order=kind==3?peep_binoculars_peep:peep_binoculars_peep_glue;count=kind==3?sizeof(peep_binoculars_peep):sizeof(peep_binoculars_peep_glue);frames=peep_binoculars_frames;px=309;py=-50;}
+  if(!peep_actor_sheets[pack-1])peep_actor_sheets[pack-1]=load_parity(pack==1?"npc_sofa.png":pack==2?"npc_sofa1.png":"npc_binoculars.png",G2D_CLUT8);
+  g2dImage *peep_actor_sheet=peep_actor_sheets[pack-1];
+  if(peep_actor_sheet){int tick=(state.peep_duration-state.peep_wait)/5;if(tick>=count)tick=count-1;const short*f=frames[order[tick]];crop(peep_actor_sheet,px+f[4]-(int)camera_x,py+f[5]-(int)camera_y,f[2],f[3],f[0],f[1],f[2],f[3]);return;}
+ }
+ const NfhPcRoom*r=&scene.rooms[state.neighbor_room];int fi=neighbor_walking?(neighbor_facing<0?24:8)+(neighbor_anim_tick/5)%8:(neighbor_facing<0?40:33)+(neighbor_anim_tick/5)%6;
+ const short*f=neighbor_anim_frames[fi];
+ float wx=(r->offset.x+state.neighbor_x)*camera_scale-53,wy=(r->offset.y+r->path_start.y)*camera_scale-44;
+ crop(neighbor_atlas,(int)(wx+f[4]-179-camera_x),(int)(wy+f[5]-165-camera_y),f[2],f[3],f[0],f[1],f[2],f[3]);
+}
+static int item_sprite_index(const char*name){
+ if(!strcmp(name,"toiletpaper"))name="wcpaper";
+ for(unsigned i=0;i<sizeof(inventory_names)/sizeof(*inventory_names);i++)if(!strcmp(name,inventory_names[i]))return i;
+ return -1;
+}
+static void draw_tutorial_sign(void){
+ if(active!=14||!game_sign||state.tutorial_step>=gameplay.trigger_count)return;
+ const NfhGpiTrigger*t=&gameplay.triggers[state.tutorial_step];
+ if(strcmp(t->position,"nearobj"))return;
+ int vi=nfh_visual_find_object(&visual,t->object);if(vi<0)return;
+ const NfhVisualFrame*f=&visual.objects[vi].still;
+ int room=-1;for(int i=0;i<scene.room_count;i++)if(!strncmp(t->object,scene.rooms[i].id,strlen(scene.rooms[i].id))&&t->object[strlen(scene.rooms[i].id)]=='/'){room=i;break;}if(room<0)return;
+ const int frames[6][6]={{0,0,61,24,-1,-1},{61,0,54,22,2,0},{0,24,47,19,6,1},{47,24,41,17,9,2},{88,24,35,14,12,3},{0,43,27,12,16,4}};
+ int fi=(state.frame/5)%12;if(fi>=6)fi=11-fi;
+ const int*g=frames[fi];const NfhPcRoom*r=&scene.rooms[room];
+ crop(game_sign,sx(r->offset.x+f->x)+g[4],sy(r->offset.y+f->y)+g[5],g[2],g[3],g[0],g[1],g[2],g[3]);
+}
+static void hud_number(int x,int y,const char*str,int row){
+ const char*chars="0123456789%/:-";
+ int len=strlen(str);x-=len*9;
+ for(int i=0;i<len;i++){const char*q=strchr(chars,str[i]);if(q)crop(game_digits,x+i*9,y,16,22,(q-chars)*16,row*22,16,22);}
+}
+#include "context_prompt.h"
+static void draw_game(void){
+ if(active<0)return;
+ profile_draw=1;profile_loads=profile_door_loads=0;profile_load_us=0;unsigned long long draw_started=sceKernelGetSystemTimeWide();
+ load_game_art();update_camera();g2d_Clear(BLACK);draw_house();
+ draw_demo_doors(0);draw_room_objects(0);draw_demo_doors(1);draw_room_objects(1);
+ draw_dynamic_objects();draw_recipe_results();draw_pets();draw_wardrobe_animation();
+ draw_tutorial_sign();draw_player();draw_neighbor();
+ crop(game_hud,0,192,480,80,0,0,480,80);
+ int count=0;for(int i=0;i<gameplay.trick_count;i++)if(state.trick_done[i])count++;
+ char stats[20];snprintf(stats,sizeof(stats),"%d/%d",count,episode_tricks[active]);hud_number(474,232,stats,1);
+ snprintf(stats,sizeof(stats),"%d%%",state.score);hud_number(414,247,stats,0);
+ int left=nfh_runtime_time_left(&state,&gameplay);
+ if(left>=0){int sec=(left+59)/60;snprintf(stats,sizeof(stats),"%02d:%02d",sec/60,sec%60);}else strcpy(stats,"--:--");
+ hud_number(438,203,stats,2);
+ int first=state.selected_item>=5?state.selected_item-4:0;
+ for(int i=first;i<state.inventory_count&&i<first+5;i++){
+  int item=item_sprite_index(state.inventory[i].name),x=99+(i-first)*45;
+  if(item<0){tiny_text(x+2,249,state.inventory[i].name,0xFFFFFFFF);continue;}
+  int st=inventory_open&&i==state.selected_item?0:1,cell=item*3+st,row=cell/11,col=cell%11;
+  crop(row>=15?game_items2:game_items1,x,235,45,34,col*45,(row>=15?row-15:row)*34,45,34);
+ }
+ crop(game_buttons,319,257,16,16,23,23,23,23);
+ int emotion=state.angry>0?(state.breakdown_frames>0?3:state.angry_cooldown>0?2:1):0;
+ crop(game_hud,3,230,44,42,47*emotion,80,44,42);
+ int anger_h=(int)(65.0f*state.angry/100.0f);if(anger_h>0)crop(game_angry,51,268-anger_h,16,anger_h,0,65-anger_h,16,anger_h);
+ snprintf(stats,sizeof(stats),"%d",state.breakdowns);hud_number(465,250,stats,1);
+ if(start_held)crop(game_hud,450,208,20,20,480,0,20,20);
+ if(active>=14 && active<=16 && state.phase==NFH_RT_PLAYING){
+  int tip=-1;
+  if(active==14 && state.tutorial_step<6) tip=state.tutorial_step;
+  if(active==15 || active==16){
+   int ark=nfh_gameplay_find_object(&gameplay,"anc/ark_dummy");
+   if(ark<0) ark=nfh_gameplay_find_object(&gameplay,"anc/ark");
+   if(ark>=0 && state.opened[ark]<2) tip=state.opened[ark]?7:6;
+   else if(active==15 && nfh_runtime_item_count(&state,"marker")) tip=8;
+   else if(nfh_runtime_item_count(&state,"marbles")) tip=9;
+   else tip=state.hidden?11:10;
+  }
+  if(tip>=0){
+   if(tutorial_art_index!=tip){drop_image(&tutorial_art);char p[32];snprintf(p,sizeof(p),"tutorial_%d.png",tip);tutorial_art=load_parity(p,G2D_RGBA8888);tutorial_art_index=tip;printf("NFH_TUTORIAL_HINT ep=%d step=%d loaded=%d\n",active,tip,tutorial_art!=NULL);}
+   if(tutorial_art)img(tutorial_art,0,0,tutorial_art->w,tutorial_art->h);
+  }
+ }
+ if(state.sneaking)tiny_text(344,216,"SNEAK",0xFF80FF80);
+ if(!state.player_door.left)draw_context_prompts();
+ if(state.phase==NFH_RT_WON||state.phase==NFH_RT_CAUGHT||state.phase==NFH_RT_BELOW_QUOTA){
+  if(!result_bg)result_bg=load_parity("result_bg.png",G2D_RGBA8888);
+  if(!result_btn)result_btn=load_parity("result_btn.png",G2D_RGBA8888);
+  crop(result_bg,103,18,275,198,0,state.phase==NFH_RT_WON?198:0,275,198);
+  snprintf(stats,sizeof(stats),"%d/%d",count,episode_tricks[active]);hud_number(288,121,stats,1);
+  snprintf(stats,sizeof(stats),"%d%%",state.score);hud_number(290,150,stats,0);
+  for(int j=0;j<2;j++)crop(result_btn,196+76*j,172,72,16,72*j,(result_choice==j?16:0),72,16);
+ }else if(state.phase!=NFH_RT_PLAYING){
+  g2d_DrawRectFilled(88,84,304,72,state.phase==NFH_RT_WON?0xE0209050:(state.phase==NFH_RT_CAUGHT?0xE0A03030:0xE0203448),240);
+  tiny_text(112,98,state.phase==NFH_RT_WON?"EPISODE CLEAR":(state.phase==NFH_RT_CAUGHT?"CAUGHT CIRCLE RETRY":"PAUSED"),0xFFFFFFFF);
+ }
+ g2d_Flip(G2D_VSYNC);
+ profile_draw=0;unsigned long long draw_elapsed=sceKernelGetSystemTimeWide()-draw_started;if(profile_loads||draw_elapsed>33333)printf("NFH_FRAME_PROFILE episode=%s frame=%u entry=%d door=%d reads=%u door_reads=%u read_us=%llu draw_us=%llu\n",episode_ids[active],state.frame,state.entry_active,state.player_door.left,profile_loads,profile_door_loads,profile_load_us,draw_elapsed);
+ if(state.frame<=1)printf("NFH_FIRST_FRAME episode=%s frame=%d tick=%llu\n",episode_ids[active],state.frame,(unsigned long long)sceKernelGetSystemTimeWide());
+}
+static NfhRuntimeInput runtime_input(u32 hit, u32 held) {
+ if(hit & PSP_CTRL_SELECT) return NFH_RT_PAUSE;
+ if(state.phase!=NFH_RT_PLAYING) {
+  if(hit & PSP_CTRL_CIRCLE) return state.phase==NFH_RT_PAUSED?NFH_RT_PAUSE:NFH_RT_CANCEL;
+  if(hit & PSP_CTRL_CROSS && state.phase!=NFH_RT_PAUSED) return NFH_RT_CANCEL;
+  return NFH_RT_NONE;
+ }
+ if(!state.inventory_count) inventory_open=0;
+ if(hit & PSP_CTRL_TRIANGLE) { if(state.inventory_count) inventory_open=!inventory_open; return NFH_RT_NONE; }
+ if(hit & PSP_CTRL_CIRCLE) return NFH_RT_HIDE;
+ if(hit & PSP_CTRL_CROSS) return NFH_RT_PRIMARY;
+ if(hit & PSP_CTRL_SQUARE) return inventory_open?NFH_RT_USE_ITEM:NFH_RT_INSPECT;
+ if(!inventory_open && (held&(PSP_CTRL_UP|PSP_CTRL_DOWN)) && (hit&PSP_CTRL_RTRIGGER))return NFH_RT_ROUTE_NEXT;
+ if(!inventory_open && (held&(PSP_CTRL_UP|PSP_CTRL_DOWN)) && (hit&PSP_CTRL_LTRIGGER))return NFH_RT_NONE;
+ if(hit & PSP_CTRL_RTRIGGER) {
+   if(inventory_open) return state.selected_item+1<state.inventory_count?NFH_RT_NEXT_ITEM:NFH_RT_NONE;
+   return NFH_RT_TARGET_NEXT;
+ }
+ if(hit & PSP_CTRL_LTRIGGER) {
+   if(inventory_open) return state.selected_item>0?NFH_RT_PREV_ITEM:NFH_RT_NONE;
+   return NFH_RT_TARGET_PREV;
+ }
+ if((held&(PSP_CTRL_UP|PSP_CTRL_DOWN))&&(held&PSP_CTRL_RTRIGGER))return NFH_RT_NONE;
+ if(held & PSP_CTRL_UP) return NFH_RT_MOVE_UP;
+ if(held & PSP_CTRL_DOWN) return NFH_RT_MOVE_DOWN;
+ if(held & PSP_CTRL_LEFT) return NFH_RT_WALK_LEFT;
+ if(held & PSP_CTRL_RIGHT) return NFH_RT_WALK_RIGHT;
+ return NFH_RT_NONE;
+}
+static void set_app_directory(int argc,char **argv){const char*exe=NULL;const char*source="init";char path[256];if(argc>0&&argv&&argv[0]&&strchr(argv[0],'/')){exe=argv[0];source="argv0";}if(!exe)exe=sceKernelInitFileName();if(!exe||!*exe){printf("NFH_APPDIR no executable path; keep boot cwd\n");return;}size_t n=strlen(exe);if(n>=sizeof(path)){printf("NFH_APPDIR path too long\n");return;}memcpy(path,exe,n+1);char*slash=strrchr(path,'/');if(!slash){printf("NFH_APPDIR no parent in %s\n",path);return;}if(slash==path)slash[1]=0;else *slash=0;int rc=sceIoChdir(path);printf("NFH_APPDIR source=%s path=%s rc=%d\n",source,path,rc);}
+static void log_heap(const char*stage){printf("NFH_MEM %s total=%lu max=%lu\n",stage,(unsigned long)sceKernelTotalFreeMemSize(),(unsigned long)sceKernelMaxFreeMemSize());}
+static void leave_game(int page){
+ printf("NFH_LEAVE_GAME begin episode=%d page=%d\n",active,page);save_campaign();printf("NFH_LEAVE_GAME save\n");free_episode_gfx();printf("NFH_LEAVE_GAME episode_gfx\n");free_level_art();printf("NFH_LEAVE_GAME retained common=%lu\n",common_atlas_bytes());free_menu_art();menu=1;selected=active;switch_menu_page(page);load_menu_art();printf("NFH_LEAVE_GAME complete page=%d\n",menu_page);
+}
+static void open_pause(void){
+ menu=1;free_menu_art();switch_menu_page(UI_PAUSE);selected=active;load_menu_art();
+ printf("NFH_PAUSE_OPEN episode=%d frame=%u\n",active,(unsigned)state.frame);
+}
+static void close_pause(void){
+ menu=0;free_menu_art();menu_choice_down=-1;
+ printf("NFH_PAUSE_RESUME episode=%d frame=%u\n",active,(unsigned)state.frame);
+}
+#include "cezeos_intro.h"
+int main(int argc,char**argv){
+ setvbuf(stdout,NULL,_IONBF,0);set_app_directory(argc,argv);callbacks();
+ int cycle_rc=sceCtrlSetSamplingCycle(0), analog_rc=sceCtrlSetSamplingMode(PSP_CTRL_MODE_ANALOG), idle_rc=sceCtrlSetIdleCancelThreshold(25,25);
+ printf("NFH_CTRL_INIT cycle=%d analog=%d idle=%d\n",cycle_rc,analog_rc,idle_rc);
+ unsigned int intro_mask=0;g2dInit();cezeos_intro_play("assets_converted/studio/cezeos_atlas.png",&intro_mask);if(!nfh_startup(&intro_mask,&running)){sceKernelExitGame();return 0;}load_campaign();load_timer_preference();load_menu_art();music_start();
+ printf("NFH_RUNTIME_MENU episodes=17 native viewport=480x272\n");
+ SceCtrlLatch latch={0};sceCtrlReadLatch(&latch);
+ SceCtrlData pad={0};NfhInputState ctrl={0};int last_active=-2,last_phase=-1,prev_stick_x=0,prev_stick_y=0;
+ while(running){
+  int sampled=sceCtrlPeekBufferPositive(&pad,1);
+  if(sampled>0){stick_x=(int)pad.Lx-128;stick_y=(int)pad.Ly-128;}else {stick_x=stick_y=0;if(++input_errors==1)printf("NFH_CTRL_READ_FAIL %d\n",sampled);}
+  /* Demo: analog is exclusively camera or briefing scroll. D-pad drives character and menus. */
+  if(sampled>0) intro_mask &= pad.Buttons;
+  nfh_input_sample(&ctrl,sampled>0,(pad.Buttons & ~intro_mask),128,128,PSP_CTRL_LEFT,PSP_CTRL_RIGHT,PSP_CTRL_UP,PSP_CTRL_DOWN);
+  u32 hit=ctrl.pressed,release=ctrl.released,held=sampled>0?ctrl.held:0;int latch_n=sceCtrlReadLatch(&latch);
+  if(menu&&latch_n>0){const u32 keys=PSP_CTRL_LEFT|PSP_CTRL_RIGHT|PSP_CTRL_UP|PSP_CTRL_DOWN|PSP_CTRL_CROSS|PSP_CTRL_CIRCLE|PSP_CTRL_START|PSP_CTRL_SELECT;hit|=latch.uiMake&keys&~intro_mask;release|=latch.uiBreak&keys&~intro_mask;}
+  start_held=(held&PSP_CTRL_START)!=0;
+  int track=0;
+  if(!menu&&active>=0){int family=(active&1)?1:0;int quota=episode_quota[active];if(quota<30)quota=30;if(state.score>=quota*2/3)track=family?4:3;else if(gameplay.angry_time>0&&nfh_runtime_play_frames(&state)>gameplay.angry_time*40)track=family?6:5;else track=family?2:1;}
+  music_select(track);
+  if(!menu&&active>=0){if(active!=last_active){music_jingle(3);last_active=active;last_phase=state.phase;}if(last_phase!=(int)state.phase){if(state.phase==NFH_RT_CAUGHT)music_jingle(0);else if(state.phase==NFH_RT_BELOW_QUOTA)music_jingle(1);else if(state.phase==NFH_RT_WON){int done=0;for(int j=0;j<gameplay.trick_count;j++)done+=!!state.trick_done[j];music_jingle(done>=episode_tricks[active]?5:4);}last_phase=state.phase;}}
+  if(menu){
+   const u32 directions=PSP_CTRL_LEFT|PSP_CTRL_RIGHT|PSP_CTRL_UP|PSP_CTRL_DOWN;ctrl.pressed=hit;u32 nav=nfh_input_menu(&ctrl,directions);
+   if(menu_page==UI_MAIN&&(hit&PSP_CTRL_SELECT)){time_limit_enabled=!time_limit_enabled;save_timer_preference();printf("NFH_TIMER_OPTION enabled=%d\n",time_limit_enabled);}
+   int old_choice=menu_page==UI_EPISODES?selected:page_selected;
+   if(menu_page==UI_EPISODES){
+    if(nav&PSP_CTRL_LEFT)selected=grid_move(selected,-1,0);
+    else if(nav&PSP_CTRL_RIGHT)selected=grid_move(selected,1,0);
+    else if(nav&PSP_CTRL_UP)selected=grid_move(selected,0,-1);
+    else if(nav&PSP_CTRL_DOWN)selected=grid_move(selected,0,1);
+   }else if(menu_page==UI_MAIN||menu_page==UI_PAUSE){
+    int max=menu_page==UI_MAIN?2:3;
+    if(nav&PSP_CTRL_UP&&page_selected>0)page_selected--;
+    else if(nav&PSP_CTRL_DOWN&&page_selected<max)page_selected++;
+   }
+   int choice=menu_page==UI_EPISODES?selected:page_selected;
+   if(choice!=old_choice){menu_choice_down=-1;sfx_play(5);}
+   if(hit&(PSP_CTRL_CROSS|PSP_CTRL_START)){menu_choice_down=choice;sfx_play(0);}
+   if(hit&PSP_CTRL_CIRCLE)sfx_play(0);
+   if(release&PSP_CTRL_CIRCLE){
+    if(menu_page==UI_PAUSE)close_pause();
+    else if(menu_page!=UI_MAIN)switch_menu_page(UI_MAIN);
+   }else if(release&(PSP_CTRL_CROSS|PSP_CTRL_START)){
+    int clicked=menu_choice_down;menu_choice_down=-1;
+    if(clicked==choice){
+     if(menu_page==UI_MAIN){if(choice==0)switch_menu_page(UI_EPISODES);else if(choice==1)switch_menu_page(UI_CREDITS);else running=0;}
+     else if(menu_page==UI_EPISODES){if(load_episode(selected)){last_active=-2;} }
+     else if(menu_page==UI_PAUSE){
+      if(choice==0)close_pause();
+      else if(choice==1){int ep=active;last_active=-2;load_episode(ep);}
+      else if(choice==2)leave_game(UI_EPISODES);
+      else leave_game(UI_MAIN);
+     }else if(menu_page==UI_CREDITS)switch_menu_page(UI_MAIN);
+    }
+   }
+   if(hit||release)printf("NFH_MENU page=%d choice=%d episode=%d menu=%d\n",menu_page,choice,selected,menu);
+   if(menu&&running)draw_menu();
+  }else{
+   ctrl.repeat_ticks=0;
+   if(state.phase==NFH_RT_WON||state.phase==NFH_RT_CAUGHT||state.phase==NFH_RT_BELOW_QUOTA){
+    if(hit&PSP_CTRL_LEFT){result_choice=0;result_pressed=-1;}
+    if(hit&PSP_CTRL_RIGHT){result_choice=1;result_pressed=-1;}
+    if(hit&PSP_CTRL_CROSS)result_pressed=result_choice;
+    if((release&PSP_CTRL_CROSS)&&result_pressed==result_choice){
+     result_pressed=-1;if(result_choice==0){int ep=active;last_active=-2;load_episode(ep);}else leave_game(UI_EPISODES);
+    }
+    if(menu)draw_menu();else draw_game();continue;
+   }
+   if(hit&PSP_CTRL_START)sfx_play(0);
+   if(release&PSP_CTRL_START){open_pause();draw_menu();}
+   else {
+    state.sneaking=!state.entry_active&&(held&PSP_CTRL_LTRIGGER)!=0;
+    NfhRuntimeInput in=state.entry_active?NFH_RT_NONE:runtime_input(hit,held);
+    int old_entry=state.entry_active;
+    if(wardrobe_anim_active&&state.frame-wardrobe_anim_start<100){
+      if(in!=NFH_RT_NONE)wardrobe_queued=in;
+      in=NFH_RT_NONE;
+    }else if(wardrobe_queued!=NFH_RT_NONE){
+      if(in==NFH_RT_NONE)in=wardrobe_queued;
+      wardrobe_queued=NFH_RT_NONE;
+    }
+    int old_room=state.room,old_inventory=state.inventory_count,old_score=state.score,old_hidden=state.hidden,old_neighbor_room=state.neighbor_room;
+    int old_tricks=0;for(int j=0;j<gameplay.trick_count;j++)old_tricks+=!!state.trick_done[j];
+    float old_x=state.x,old_neighbor_x=state.neighbor_x;unsigned old_pserial=state.player_door.serial,old_nserial=state.neighbor_door.serial;int old_pdoor=state.player_door.left,old_ndoor=state.neighbor_door.left,was_pw=player_walking,was_nw=neighbor_walking,old_pf=player_facing,old_nf=neighbor_facing;
+    int wardrobe_interact=((in==NFH_RT_INTERACT||in==NFH_RT_HIDE)&&near_wardrobe());
+    if(active==6&&state.frame==0)printf("NFH_LAUNDRY_FIRST_STEP before\n");
+    nfh_runtime_step(&state,&gameplay,&scene,in);
+    if(old_entry&&!state.entry_active)printf("NFH_ENTRY_READY episode=%s room=%d x=%.0f elapsed=%d play_frames=%d\n",episode_ids[active],state.room,state.x,state.entry_elapsed,nfh_runtime_play_frames(&state));
+    if(active==6&&state.frame==1)printf("NFH_LAUNDRY_FIRST_STEP after\n");
+    player_walking=state.room==old_room&&fabsf(state.x-old_x)>0.1f;
+    if(player_walking)player_facing=state.x>old_x?1:-1;
+    if(was_pw!=player_walking||old_pf!=player_facing)player_anim_tick=0;else player_anim_tick++;
+    neighbor_walking=state.neighbor_room==old_neighbor_room&&fabsf(state.neighbor_x-old_neighbor_x)>0.1f;
+    if(neighbor_walking)neighbor_facing=state.neighbor_x>old_neighbor_x?1:-1;
+    if(was_nw!=neighbor_walking||old_nf!=neighbor_facing)neighbor_anim_tick=0;else neighbor_anim_tick++;
+    if(old_pserial!=state.player_door.serial)printf("NFH_DOOR start actor=woody from=%d to=%d total=%d source=%d dest=%d\n",state.player_door.from,state.player_door.to,state.player_door.total,state.player_door.src_kind,state.player_door.dst_kind);
+    if(state.player_door.left>0&&((state.player_door.total-state.player_door.left)==0||(state.player_door.total-state.player_door.left)==50||(state.player_door.total-state.player_door.left)==100))printf("NFH_DOOR_CONCURRENT actor=woody elapsed=%d source_frame=%d dest_frame=%d\n",state.player_door.total-state.player_door.left,nfh_runtime_door_frame(&state.player_door,1),nfh_runtime_door_frame(&state.player_door,0));
+    if(old_nserial!=state.neighbor_door.serial)printf("NFH_DOOR start actor=neighbor from=%d to=%d total=%d source=%d dest=%d\n",state.neighbor_door.from,state.neighbor_door.to,state.neighbor_door.total,state.neighbor_door.src_kind,state.neighbor_door.dst_kind);
+    if(state.neighbor_door.left>0&&((state.neighbor_door.total-state.neighbor_door.left)==0||(state.neighbor_door.total-state.neighbor_door.left)==50||(state.neighbor_door.total-state.neighbor_door.left)==100))printf("NFH_DOOR_CONCURRENT actor=neighbor elapsed=%d source_frame=%d dest_frame=%d\n",state.neighbor_door.total-state.neighbor_door.left,nfh_runtime_door_frame(&state.neighbor_door,1),nfh_runtime_door_frame(&state.neighbor_door,0));
+    if(old_pdoor>0&&!state.player_door.left)printf("NFH_DOOR end actor=woody room=%d frame=%d\n",state.room,state.frame);
+    if(old_ndoor>0&&!state.neighbor_door.left)printf("NFH_DOOR end actor=neighbor room=%d frame=%d\n",state.neighbor_room,state.frame);
+    if(wardrobe_interact&&state.hidden!=old_hidden)start_wardrobe_animation(old_hidden?0:1);
+    update_wardrobe_animation();
+    int new_tricks=0;for(int j=0;j<gameplay.trick_count;j++)new_tricks+=!!state.trick_done[j];
+    if(state.phase==NFH_RT_PLAYING&&!strncmp(gameplay.id,"level_",6)&&new_tricks>old_tricks)music_jingle(2);
+    play_door_frame_sound(&state.player_door,0);play_door_frame_sound(&state.neighbor_door,1);
+    if(state.room!=old_room&&!state.player_door.left)sfx_play(1);else if(state.inventory_count>old_inventory)sfx_play(2);else if(state.score>old_score&&new_tricks==old_tricks)sfx_play(3);else if((in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY)&&new_tricks==old_tricks)sfx_play(4);
+    if(state.phase==NFH_RT_WON||state.phase==NFH_RT_CAUGHT||state.phase==NFH_RT_BELOW_QUOTA){
+      int tricks=0;for(int j=0;j<gameplay.trick_count;j++)tricks+=!!state.trick_done[j];
+      result_choice=1;result_pressed=-1;
+      if(state.phase==NFH_RT_WON){completed|=1u<<active;if((unsigned)state.score>best_score[active]||((unsigned)state.score==best_score[active]&&(unsigned)tricks>best_tricks[active])){best_score[active]=state.score;best_tricks[active]=tricks;}save_campaign();}
+      printf("NFH_RESULT episode=%s phase=%d score=%d quota=%d tricks=%d best=%u breakdowns=%d timer=%d frame=%d left=%d\n",episode_ids[active],state.phase,state.score,gameplay.min_quota,tricks,best_score[active],state.breakdowns,state.result_by_timer,state.frame,nfh_runtime_time_left(&state,&gameplay));
+    }
+    draw_game();
+    if((active==8||active==12||active==7||active==10||active==9||active==3||active==1||active==13||active==11||active==2||active==6||active==4||active==0||active==5)&&(hit||release||!(state.frame%30)||old_score!=state.score||old_room!=state.room))printf("NFH_FRAME f=%d w=%d,%.0f n=%d,%.0f step=%d wait=%d phase=%d score=%d items=%d sel=%d hidden=%d pet=%d alarm=%d sleep=%d\n",state.frame,state.room,state.x,state.neighbor_room,state.neighbor_x,state.peep_stage,state.peep_wait,state.phase,state.score,state.inventory_count,state.selected_item,state.hidden,state.pet_alarm_frames,state.alarm_room,state.npc_sleeping);
+    if(hit||release)printf("NFH_GAME_INPUT room=%d x=%.1f input=%d phase=%d inventory=%d open=%d tutorial=%d\n",state.room,state.x,in,state.phase,state.inventory_count,inventory_open,state.tutorial_step);
+    if(abs(stick_x-prev_stick_x)>25||abs(stick_y-prev_stick_y)>25)printf("NFH_CAMERA_INPUT stick=%d,%d actor=%.1f cam=%.1f,%.1f\n",stick_x,stick_y,state.x,camera_x,camera_y);
+   }
+  }
+  prev_stick_x=stick_x;prev_stick_y=stick_y;
+ }
+ printf("NFH_SHUTDOWN requested\n");music_stop();save_campaign();drop_image(&result_bg);drop_image(&result_btn);drop_image(&time_option);free_episode_gfx();free_game_art();free_menu_art();g2dTerm();printf("NFH_SHUTDOWN completed\n");sceKernelExitGame();return 0;
+}
