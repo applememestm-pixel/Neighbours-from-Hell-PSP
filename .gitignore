@@ -19,3 +19,8 @@ __pycache__/
 *.ogg
 *.rar
 *.zip
+
+/actions_v41/
+/actions_v44/
+*.p44
+/qa-fixtures.bin

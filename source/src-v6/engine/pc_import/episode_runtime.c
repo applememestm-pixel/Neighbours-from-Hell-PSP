@@ -1,7 +1,42 @@
 #include "episode_runtime.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
+#include "../../../action_timing_v41.h"
+static int action_time(const NfhGameplayEpisode*d,const char*object,const char*name){
+ if(!name||!name[0]||!strcmp(name,"inv")||!strcmp(name,"ms"))return 0;
+ int fallback=0;
+ for(unsigned i=0;i<sizeof(action_timings_v41)/sizeof(*action_timings_v41);i++){const NfhActionTiming*a=&action_timings_v41[i];if(strcmp(a->object,object)||strcmp(a->name,name))continue;if(!strcmp(a->episode,d->id))return (int)a->n*5;if(!strcmp(a->episode,"generic"))fallback=(int)a->n*5;}
+ return fallback;
+}
+static void start_visual(NfhActorVisual*v,const NfhGameplayEpisode*d,int room,int base,int npc,const char*actor,const char*object,const char*object_anim,int duration,int priority){
+ if(v->left>0&&v->priority>priority)return;
+ const char*who=npc?"neighbor":"woody";
+ int a=action_time(d,who,actor),b=action_time(d,object?object:"",object_anim);
+ if(!a&&!b)return;
+ memset(v,0,sizeof(*v));v->room=room;v->base=base;v->priority=priority;
+ if(a||(!strcmp(actor?actor:"","inv")&&b))snprintf(v->actor,sizeof(v->actor),"%s",actor);
+ if(b){snprintf(v->object,sizeof(v->object),"%s",object);snprintf(v->object_anim,sizeof(v->object_anim),"%s",object_anim);}
+ int native=a>b?a:b;v->total=v->left=duration>native?duration:native;
+ // No long frozen input due to source action time; the clip is the native duration.
+ if(!npc&&v->total>native)v->total=v->left=native;
+}
+static void visual_action(NfhActorVisual*v,const NfhGameplayEpisode*d,int room,int base,int npc,const NfhGpiObject*o,const NfhGpiAction*a,int duration,int priority){
+ if(!a)return;
+ const char*obj=o->gfx[0]?o->gfx:o->id;
+ if(!action_time(d,obj,a->object_anim))obj=o->id;
+ start_visual(v,d,room,base,npc,a->actor_anim,obj,a->object_anim,duration,priority);
+}
+static const NfhGpiAction* find_action(const NfhGpiObject*o,const char*who,const char*name){
+ for(int i=0;i<o->action_count;i++)if(!strcmp(o->actions[i].actor,who)&&!strcmp(o->actions[i].name,name))return &o->actions[i];
+ return NULL;
+}
+static void woody_action(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,int base,const NfhGpiObject*o,const char*name,const char*fallback){
+ const NfhGpiAction*a=o?find_action(o,"woody",name):NULL;
+ if(a)visual_action(&st->woody_visual,d,st->room,base,0,o,a,0,1);
+ if(!st->woody_visual.left&&fallback)start_visual(&st->woody_visual,d,st->room,base,0,fallback,"","",0,1);
+}
 static int room_by_id(const NfhPcScene*s,const char*id){for(int i=0;i<s->room_count;i++)if(!strcmp(s->rooms[i].id,id))return i;return -1;}
 static int named_room(const NfhPcScene*s,const char*id){const char*p=strchr(id,'/');if(!p)return -1;char r[NFH_PC_NAME_MAX];size_t n=(size_t)(p-id);if(n>=sizeof(r))return -1;memcpy(r,id,n);r[n]=0;return room_by_id(s,r);}
 static int object_id(const NfhGameplayEpisode*d,const char*id){return nfh_gameplay_find_object(d,id);}
@@ -115,7 +150,7 @@ int nfh_runtime_door_frame(const NfhDoorTransit*t,int source){
  int n=source?t->leave_frames:t->enter_frames;if(n<=0)return -1;
  int i=(t->total-t->left)/5;return i<n?i:n-1;
 }
-static void route_player(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,int ri){const NfhPcRoom*r=&s->rooms[st->room];const NfhPcEntity*route=&r->neighbors[ri];int dest=room_by_id(s,route->name);if(dest<0||(st->animate_doors&&door_is_reserved(s,&st->neighbor_door,route)))return;if(st->animate_doors)begin_door(&st->player_door,d,s,st->room,dest,ri,0);NfhGpiPoint spawn;float x=s->rooms[dest].path_start.x;if(nfh_runtime_find_hotspot(d,route->door_out,"woody_out",&spawn)||nfh_runtime_find_hotspot(d,route->door_out,"woody",&spawn))x=spawn.x;/* Some original door-out markers are 2px outside the walk path. Clamp now instead of a one-frame shift after entering. */float lo=s->rooms[dest].path_start.x,hi=s->rooms[dest].path_end.x;if(lo>hi){float a=lo;lo=hi;hi=a;}if(x<lo)x=lo;if(x>hi)x=hi;st->room=dest;st->x=x;st->hidden=0;st->route_hint=-1;st->target_hint=-1;if(!st->player_door.left)activate_room_triggers(st,d,s);
+static void route_player(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,int ri){const NfhPcRoom*r=&s->rooms[st->room];const NfhPcEntity*route=&r->neighbors[ri];int dest=room_by_id(s,route->name);if(dest<0||(st->animate_doors&&door_is_reserved(s,&st->neighbor_door,route)))return;if(st->animate_doors){unsigned old_serial=st->player_door.serial;begin_door(&st->player_door,d,s,st->room,dest,ri,0);if(st->player_door.serial==old_serial||!st->player_door.left)return;}NfhGpiPoint spawn;float x=s->rooms[dest].path_start.x;if(nfh_runtime_find_hotspot(d,route->door_out,"woody_out",&spawn)||nfh_runtime_find_hotspot(d,route->door_out,"woody",&spawn))x=spawn.x;/* Some original door-out markers are 2px outside the walk path. Clamp now instead of a one-frame shift after entering. */float lo=s->rooms[dest].path_start.x,hi=s->rooms[dest].path_end.x;if(lo>hi){float a=lo;lo=hi;hi=a;}if(x<lo)x=lo;if(x>hi)x=hi;st->room=dest;st->x=x;st->hidden=0;st->route_hint=-1;st->target_hint=-1;if(!st->player_door.left)activate_room_triggers(st,d,s);
  if(!strncmp(d->id,"level_",6)&&!strcmp(s->rooms[dest].id,"fro")){if(st->animate_doors&&st->player_door.left)st->door_pending_exit=1;else st->phase=st->score>=d->min_quota?NFH_RT_WON:NFH_RT_BELOW_QUOTA;}
 }
 static int directional_route(NfhEpisodeRuntime *st,const NfhGameplayEpisode *d,
@@ -190,6 +225,17 @@ static void apply_recipes(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,int cl
   }
  }
  int changed;do{changed=0;int current=current_object(st,clicked);for(int ri=0;ri<d->recipe_count;ri++)if((primary_only?primary_recipe_matches(st,d,ri,clicked,room_id):recipe_matches(st,d,ri,clicked,room_id))){const NfhGpiRecipe*r=&d->recipes[ri];st->recipe_ready[ri]=1;changed=1;
+  if(st->gameplay_visuals){
+   if(clicked<0)woody_action(st,d,-1,NULL,"","laydown");
+   else if(current>=0){
+    const NfhGpiObject*o=&d->objects[current];const NfhGpiAction*a=NULL;
+    for(int j=0;j<r->ingredient_count&&!a;j++)if(!strchr(r->ingredients[j].name,'/'))a=find_action(o,"woody",r->ingredients[j].name);
+    if(!a){const int next=object_id(d,r->target);if(next>=0){const NfhGpiObject*variant=&d->objects[next];for(int j=0;j<r->ingredient_count&&!a;j++)if(!strchr(r->ingredients[j].name,'/')){a=find_action(variant,"woody",r->ingredients[j].name);if(a)o=variant;}}}
+    if(!a)for(int j=0;j<o->action_count;j++)if(!strcmp(o->actions[j].actor,"woody")&&strcmp(o->actions[j].name,"open")&&strcmp(o->actions[j].name,"close")&&strcmp(o->actions[j].name,"take")){a=&o->actions[j];break;}
+    if(a)visual_action(&st->woody_visual,d,st->room,clicked,0,o,a,0,1);
+    else start_visual(&st->woody_visual,d,st->room,clicked,0,"use_mid","","",0,1);
+   }
+  }
  for(int i=0;i<r->ingredient_count;i++)if(!strcmp(r->ingredients[i].name,room_id)&&strchr(r->target,'/')){
   st->floor_placed[ri]=1;st->floor_placed_x[ri]=(int)st->x;break;
  }for(int i=0;i<r->ingredient_count;i++){const NfhGpiIngredient*x=&r->ingredients[i];if(x->remove&&nfh_runtime_item_count(st,x->name)>0)item_remove(st,x->name,1);if(x->remove&&clicked>=0&&current>=0&&!strcmp(x->name,d->objects[current].id))st->used[clicked]=1;}if(clicked>=0&&strchr(r->target,'/')){int target=nfh_gameplay_find_object(d,r->target);if(target>=0)st->active_object[clicked]=target;
@@ -198,7 +244,7 @@ static void apply_recipes(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,int cl
 static void collect_contents(NfhEpisodeRuntime*st,const NfhGpiObject*o,int oi){for(int i=0;i<o->content_count;i++){if(item_add(st,o->contents[i].name,o->contents[i].count))st->opened[oi]=2;}}
 static void set_action(NfhEpisodeRuntime*st,const NfhGpiObject*o){if(o->stdaction_count){strncpy(st->last_action,o->stdactions[0],NFH_GPI_NAME_MAX-1);st->action_frames=30;}for(int i=0;i<o->action_count;i++)if(!strcmp(o->actions[i].actor,"woody")){strncpy(st->last_action,o->actions[i].name,NFH_GPI_NAME_MAX-1);int n=atoi(o->actions[i].time);st->action_frames=n>0?n*60:30;return;}}
 static int recipe_room(const NfhGameplayEpisode*d,const NfhPcScene*s,int ri){int room=named_room(s,d->recipes[ri].target);if(room>=0)return room;for(int j=0;j<d->recipes[ri].ingredient_count;j++){room=named_room(s,d->recipes[ri].ingredients[j].name);if(room>=0)return room;}return -1;}
-static void complete_check(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d){if(strncmp(d->id,"tutorial_",9)||st->unsupported_tricks)return;for(int i=0;i<d->trick_count;i++)if(!st->trick_done[i])return;st->phase=NFH_RT_WON;}
+static void complete_check(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d){if(strncmp(d->id,"tutorial_",9)||st->unsupported_tricks)return;if(st->gameplay_visuals&&st->neighbor_visual.left>0&&st->neighbor_visual.priority>=2)return;for(int i=0;i<d->trick_count;i++)if(!st->trick_done[i])return;st->phase=NFH_RT_WON;}
 static int same_actor_hotspot(const NfhGameplayEpisode*d,const char*a,const char*b){NfhGpiPoint x,y;if(!nfh_runtime_find_hotspot(d,a,"neighbor",&x)&&!nfh_runtime_find_hotspot(d,a,"woody",&x))return 0;if(!nfh_runtime_find_hotspot(d,b,"neighbor",&y)&&!nfh_runtime_find_hotspot(d,b,"woody",&y))return 0;return x.x==y.x&&x.y==y.y;}
 static int neighbor_action_index(const NfhGpiObject*o){for(int i=0;i<o->action_count;i++)if(!strcmp(o->actions[i].actor,"neighbor")&&strcmp(o->actions[i].name,"enter")&&strcmp(o->actions[i].name,"leave"))return i;return -1;}
 static int action_state_score(const char*action,const char*state){const char*s=strchr(state,'/');if(!s)return 0;s++;int score=0;char token[64];size_t n=0;for(const char*p=action;*p;p++){if(*p=='_'){if(n){token[n]=0;if(strstr(s,token))score+=3;n=0;}}else if(n+1<sizeof(token))token[n++]=*p;}if(n){token[n]=0;if(strstr(s,token))score+=3;}return score;}
@@ -219,8 +265,16 @@ static void anger_step(NfhEpisodeRuntime*st){
 }
 static void react_room(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,int room,int event_object){for(int i=0;i<d->recipe_count;i++){if(!st->recipe_ready[i]||st->recipe_triggered[i]||!d->recipes[i].trick)continue;int target_room=recipe_room(d,s,i);if(target_room>=0&&target_room!=room)continue;int has_trigger=0,permitted=0;for(int j=0;j<d->trigger_count;j++){const NfhGpiTrigger*t=&d->triggers[j];if(strcmp(t->object,d->recipes[i].target))continue;has_trigger=1;if(t->actor[0]&&strcmp(t->actor,"neighbor"))continue;if(!strcmp(t->position,"room")){permitted=1;continue;}if(!strcmp(t->position,"nearobj")){NfhGpiPoint p;if((nfh_runtime_find_hotspot(d,t->object,"neighbor",&p)||nfh_runtime_find_hotspot(d,t->object,"woody",&p))&&abs((int)st->neighbor_x-(p.x+(st->floor_placed[i]?st->floor_placed_x[i]:0)))<=55)permitted=1;}}
   if(!has_trigger){int target=nfh_gameplay_find_object(d,d->recipes[i].target);if(event_object==-1||(event_object>=0&&target>=0&&current_object(st,event_object)==target))permitted=1;}
+  if(st->floor_placed[i]&&event_object!=-2&&event_object!=-1)continue;
   if(!permitted) continue;
-  st->recipe_triggered[i]=1;int trick=trick_for_target(d,d->recipes[i].target);count_trick(st,d,trick);}
+  st->recipe_triggered[i]=1;int trick=trick_for_target(d,d->recipes[i].target);count_trick(st,d,trick);
+  if(st->gameplay_visuals){
+   if(st->floor_placed[i]){
+    st->neighbor_x=(float)st->floor_placed_x[i];
+    start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,st->neighbor_facing<0?"slip3":"slip1","","",0,3);
+    st->action_reaction=1;
+   }else st->action_reaction=2;
+  }}
  complete_check(st,d);}
 static void prepare_neighbor_events(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,int room){st->neighbor_event_count=0;st->neighbor_event_index=0;const NfhPcRoom*r=&s->rooms[room];
  for(int i=0;i<d->recipe_count&&st->neighbor_event_count<NFH_RT_MAX_NEIGHBOR_EVENTS;i++){
@@ -240,7 +294,7 @@ static void peep_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,c
  enum {SOFA,TO_KITCHEN,MICROWAVE,BINOCULARS,TO_LIVING,TV};
  static const char *ids[]={"lir/sofa","lir/kit","kit/microwave","kit/binoculars","kit/lir","lir/tv"};
  int k=st->peep_stage;
- if(st->peep_wait){--st->peep_wait;return;}st->peep_anim=0;
+ if(st->peep_wait){--st->peep_wait;return;}st->neighbor_intent=object_id(d,ids[k]);st->peep_anim=0;
  int base=object_id(d,ids[k]); if(base<0)return;
  int effective=current_object(st,base);
  if(k==TV&&effective==base){st->peep_stage=SOFA;return;} /* checks TV from doorway */
@@ -259,10 +313,13 @@ static void peep_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,c
   react_room(st,d,s,st->neighbor_room,base);
   if(k==SOFA){st->peep_anim=effective==base?1:2;st->peep_wait=(effective==base?6+32*3+26*2+6:42)*5;}
   else if(k==BINOCULARS){st->peep_anim=effective==base?3:4;st->peep_wait=(effective==base?72:89)*5;}
-  else if(effective!=base)st->peep_wait=100;
+  else if(effective!=base){
+   st->peep_wait=115;
+   if(st->gameplay_visuals){const NfhGpiObject*o=&d->objects[effective];const NfhGpiAction*a=find_action(o,"neighbor",k==MICROWAVE?"clean":"repair");if(a)visual_action(&st->neighbor_visual,d,st->neighbor_room,base,1,o,a,st->peep_wait,2);else start_visual(&st->neighbor_visual,d,st->neighbor_room,base,1,"shout0","","",0,2);st->action_reaction=0;}
+  }
   if(effective!=base)st->active_object[base]=-1;
  }
- st->peep_duration=st->peep_wait;st->peep_stage=(k+1)%6;
+ st->peep_duration=st->peep_wait;st->peep_stage=(k+1)%6;st->action_reaction=0;
 }
 /* Original object XML exposes action names, timing, hotspots and trick variants,
  * but not the original HAL interpreter or complete routine order. These explicit
@@ -354,16 +411,39 @@ static int neighbor_route_to(const NfhEpisodeRuntime*st,const NfhGameplayEpisode
  while(prev[target]!=start)target=prev[target];
  return via[target];
 }
-static void floor_contact(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){
+static int floor_contact(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){
+ int before=st->score;
  for(int i=0;i<d->recipe_count;i++)if(st->floor_placed[i]&&st->recipe_ready[i]&&!st->recipe_triggered[i]&&recipe_room(d,s,i)==st->neighbor_room){
   const char*target=d->recipes[i].target;int found=0;for(int k=0;k<d->trigger_count;k++)
    if(!strcmp(d->triggers[k].object,target)&&!strcmp(d->triggers[k].actor,"neighbor")&&!strcmp(d->triggers[k].position,"nearobj"))found=1;
   if(found&&abs((int)st->neighbor_x-st->floor_placed_x[i])<=36)react_room(st,d,s,st->neighbor_room,-2);
  }
+ return st->score!=before;
 }
 static void award_one(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const char*name){
  int t=trick_for_target(d,name);if(t<0||st->trick_done[t])return;
- count_trick(st,d,t);
+ count_trick(st,d,t);if(st->gameplay_visuals){
+  st->action_reaction=2;
+  const char*clip=NULL;
+  if(!strcmp(name,"lir/tabacbox_explosive"))clip="pipe_explo";
+  else if(strstr(name,"stickyhat")||strstr(name,"hatcut"))clip="riphat";
+  else if(strstr(name,"medal")&&strstr(name,"rat"))clip="handrat";
+  else if(strstr(name,"balloon"))clip="blowballoon";
+  else if(strstr(name,"gun_loaded_plugged"))clip="rifle_explode";
+  else if(!strcmp(name,"bas/gun_loaded"))clip="shoot_rifle";
+  else if(!strcmp(name,"bas/electrotrap")||!strcmp(name,"anc/fuse"))clip="eshock";
+  else if(!strcmp(name,"anc/skippingrope_knotted"))clip="jumpcrash";
+  else if(!strcmp(name,"kit/babybottle_nitro"))clip="shake_bottle_expo";
+  else if(!strcmp(name,"toi/shoebrushset"))clip="brush_black_teeth";
+  else if(!strcmp(name,"anc/deadflower"))clip="water_to_death";
+  else if(!strcmp(name,"kit/foamcream"))clip="spit";
+  if(clip){
+   const int oi=object_id(d,"neighbor");
+   const NfhGpiAction *a=oi>=0?find_action(&d->objects[oi],"neighbor",clip):NULL;
+   if(a&&action_time(d,"neighbor",a->actor_anim))clip=a->actor_anim;
+   if(action_time(d,"neighbor",clip))start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,clip,"","",0,3);
+  }
+ }
  for(int i=0;i<d->recipe_count;i++)if(!strcmp(d->recipes[i].target,name)&&st->recipe_ready[i])st->recipe_triggered[i]=1;
 }
 static int xml_action(const NfhGpiObject*o,const char*name){
@@ -385,20 +465,115 @@ static int pet_in_room(const NfhPcScene*s,int room){
  if(room<0||room>=s->room_count)return 0;
  for(int i=0;i<s->rooms[room].actor_count;i++){const char*n=s->rooms[room].actors[i].name;if(!strcmp(n,"chili"))return 22;if(!strcmp(n,"dog"))return 35;}return 0;
 }
-static void pet_noise(NfhEpisodeRuntime*st,const NfhPcScene*s,int movement_or_action){
+const char *nfh_runtime_pet_clip(const NfhEpisodeRuntime*st){
+ switch(st->pet_visual_phase){
+ case NFH_PET_WAKE:return "wakeup";
+ case NFH_PET_BARK:return st->pet_visual_direction<0?"bark3":"bark1";
+ case NFH_PET_FALL_ASLEEP:return "fallasleep";
+ case NFH_PET_EAT:return "eat_cookie";
+ case NFH_PET_HOT:return "before_fire";
+ case NFH_PET_FIRE:return "spit_fire";
+ default:return "sleep";
+ }
+}
+static const char *pet_name(const NfhEpisodeRuntime*st){return st->pet_visual_kind==35?"dog":"chili";}
+static void pet_set_phase(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,int phase,int duration){
+ st->pet_visual_phase=phase;
+ int native=action_time(d,pet_name(st),nfh_runtime_pet_clip(st));
+ st->pet_visual_total=st->pet_visual_left=duration>0?duration:native;
+ if(phase==NFH_PET_SLEEP){st->pet_visual_left=st->pet_visual_total=0;st->pet_visual_room=-1;}
+}
+static int pet_direction(const NfhEpisodeRuntime*st,const NfhPcScene*s,int room,const char*name){
+ if(st->room!=room)return 1;
+ for(int j=0;j<s->rooms[room].actor_count;j++)if(!strcmp(s->rooms[room].actors[j].name,name)){return st->x<s->rooms[room].actors[j].position.x?-1:1;}
+ return 1;
+}
+static void pet_begin_wake(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,int room,int kind){
+ if(st->pet_visual_phase!=NFH_PET_SLEEP)return;
+ st->pet_visual_kind=kind;st->pet_visual_room=room;st->pet_visual_direction=pet_direction(st,s,room,pet_name(st));st->pet_visual_hot=0;
+ pet_set_phase(st,d,NFH_PET_WAKE,0);
+ st->pet_cooldown=st->pet_visual_total+kind*5+action_time(d,pet_name(st),"fallasleep")+240;
+}
+static int pet_begin_feed(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,int room,int hot){
+ st->pet_visual_kind=22;st->pet_visual_room=room;st->pet_visual_hot=hot;st->pet_visual_direction=1;
+ int give=action_time(d,"neighbor","give");if(give<=0)give=80;
+ pet_set_phase(st,d,NFH_PET_FEED_WAIT,give);
+ int wait=give+action_time(d,"chili","eat_cookie")+action_time(d,"chili","fallasleep");
+ if(hot){int fire=action_time(d,"chili","spit_fire"),burn=action_time(d,"neighbor","burn");wait+=action_time(d,"chili","before_fire")+(fire>burn?fire:burn);}
+ if(wait>st->pet_cooldown)st->pet_cooldown=wait;
+ return wait;
+}
+static void pet_visual_tick(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d){
+ if(st->pet_visual_phase==NFH_PET_SLEEP||st->pet_visual_left<=0||--st->pet_visual_left>0)return;
+ switch(st->pet_visual_phase){
+ case NFH_PET_WAKE:
+  /* Source wakeup has noise 0; the bark has noise 2 and is the actual alarm. */
+  pet_set_phase(st,d,NFH_PET_BARK,st->pet_visual_kind*5);
+  st->pet_alarm_room=st->pet_visual_room;st->pet_alarm_frames=st->pet_visual_total;
+  st->alarm_room=st->pet_visual_room;st->alarm_search=0;st->peep_wait=0;
+  if(st->room==st->pet_visual_room&&!st->hidden&&!st->player_door.left){
+   st->woody_stun=st->pet_alarm_frames;memset(&st->woody_visual,0,sizeof(st->woody_visual));
+   start_visual(&st->woody_visual,d,st->room,-1,0,st->pet_visual_direction<0?"fear1":"fear3","","",0,4);
+  }
+  break;
+ case NFH_PET_BARK:pet_set_phase(st,d,NFH_PET_FALL_ASLEEP,0);break;
+ case NFH_PET_FEED_WAIT:pet_set_phase(st,d,NFH_PET_EAT,0);break;
+ case NFH_PET_EAT:pet_set_phase(st,d,st->pet_visual_hot?NFH_PET_HOT:NFH_PET_FALL_ASLEEP,0);break;
+ case NFH_PET_HOT:
+  pet_set_phase(st,d,NFH_PET_FIRE,0);
+  award_one(st,d,"kit/cookiebox_hot");st->action_reaction=0;
+  start_visual(&st->neighbor_visual,d,st->pet_visual_room,-1,1,"burn","","",0,3);
+  break;
+ case NFH_PET_FIRE:pet_set_phase(st,d,NFH_PET_FALL_ASLEEP,0);break;
+ default:pet_set_phase(st,d,NFH_PET_SLEEP,0);break;
+ }
+}
+static void pet_noise(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,int movement_or_action){
  int pet=pet_in_room(s,st->room);
  if(st->pet_alarm_frames>0)--st->pet_alarm_frames;
  if(st->pet_cooldown>0)--st->pet_cooldown;
+ if(st->gameplay_visuals)pet_visual_tick(st,d);
  if(!pet||st->sneaking||st->hidden||!movement_or_action||st->pet_cooldown>0)return;
- /* PC generic/trigger: room-level noise 1 wakes pet; its bark action emits
-    house-level noise 2. Actor-defined bark durations remain source ticks. */
+ if(st->gameplay_visuals){pet_begin_wake(st,d,s,st->room,pet);return;}
  st->pet_alarm_room=st->room;st->pet_alarm_frames=pet*5;st->pet_cooldown=pet*5+240;
  st->alarm_room=st->room;st->alarm_search=0;st->peep_wait=0;
 }
+enum { NFH_PIG_BED_ENTER=10,NFH_PIG_BED_LOOP=11,NFH_PIG_BED_ALARM=12,NFH_PIG_BED_LEAVE=13 };
+static void clear_pig_sleep(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d){
+ if(strcmp(d->id,"level_pig"))return;
+ int b=object_id(d,"bed/bed");if(b>=0)st->active_object[b]=-1;
+ st->npc_sleeping=0;st->peep_wait=0;st->peep_anim=0;if(st->peep_stage==6)st->peep_stage=7;
+ memset(&st->neighbor_visual,0,sizeof st->neighbor_visual);
+}
+static int pig_bed_action(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,int bed,const NfhGpiObject*o,const char*name,int priority){
+ const NfhGpiAction*a=find_action(o,"neighbor",name);if(!a)return 0;
+ int t=atoi(a->time);int ticks=t>0?t*5:0;
+ visual_action(&st->neighbor_visual,d,st->neighbor_room,bed,1,o,a,ticks,priority);
+ return st->neighbor_visual.left;
+}
+static int pig_bed_advance(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d){
+ if(strcmp(d->id,"level_pig")||!st->gameplay_visuals||st->peep_anim<NFH_PIG_BED_ENTER||st->peep_anim>NFH_PIG_BED_LEAVE)return 0;
+ int b=object_id(d,"bed/bed"),sleep=object_id(d,"bed/bed_sleep");
+ if(b<0||sleep<0){clear_pig_sleep(st,d);return 1;}
+ const NfhGpiObject*o=&d->objects[sleep];int ticks=0;
+ if(st->peep_anim==NFH_PIG_BED_ENTER){
+  st->active_object[b]=sleep;ticks=pig_bed_action(st,d,b,o,"sleep",1);st->peep_anim=NFH_PIG_BED_LOOP;
+ }else if(st->peep_anim==NFH_PIG_BED_LOOP){
+  int clock=object_id(d,"bed/alarmclock");
+  int cactus=clock>=0&&st->active_object[clock]>=0&&xml_action(o,"hit_cactus")>=0;
+  if(cactus){award_one(st,d,"bed/cactusclock");st->active_object[clock]=-1;}
+  ticks=pig_bed_action(st,d,b,o,cactus?"hit_cactus":"hit_alarm",cactus?2:1);
+  st->action_reaction=0;st->peep_anim=NFH_PIG_BED_ALARM;st->peep_stage=7;
+ }else if(st->peep_anim==NFH_PIG_BED_ALARM){
+  ticks=pig_bed_action(st,d,b,o,"leave",1);st->peep_anim=NFH_PIG_BED_LEAVE;
+ }else{clear_pig_sleep(st,d);return 1;}
+ st->peep_wait=st->peep_duration=ticks>0?ticks:1;return 1;
+}
 static int neighbor_alarm(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){
  if(st->alarm_room<0)return 0;
+ if(st->npc_sleeping&&!strcmp(d->id,"level_pig"))clear_pig_sleep(st,d);
  if(st->neighbor_room!=st->alarm_room){npc_go_to(st,d,s,st->alarm_room);return 1;}
- if(st->room==st->alarm_room&&!st->hidden&&!st->player_door.left){st->phase=NFH_RT_CAUGHT;return 1;}
+ if(st->room==st->alarm_room&&!st->hidden&&!st->player_door.left){if(st->gameplay_visuals){st->chase_state=2;st->chase_timer=600;st->alarm_room=-1;}else st->phase=NFH_RT_CAUGHT;return 1;}
  if(++st->alarm_search>=120){st->alarm_room=-1;st->alarm_search=0;}
  return 1;
 }
@@ -407,7 +582,9 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
   int phone=object_id(d,"anc/phone");
   if(strcmp(d->id,"level_piano")||phone<0||st->active_object[phone]<0){--st->peep_wait;return;}
   st->peep_wait=0;
- }st->peep_anim=0;
+ }
+ if(pig_bed_advance(st,d))return;
+ st->peep_anim=0;
  const NfhActivity*activity=&list[st->peep_stage%count];
  NfhActivity phone={"anc/phone","phone",155};
  int phone_base=object_id(d,"anc/phone");
@@ -420,6 +597,7 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
  if(bbq&&(st->peep_stage==3||st->peep_stage==4)&&!st->pending_fuel){st->peep_stage=5;return;}
  if(pig&&st->npc_sleeping&&st->peep_stage==6){st->npc_sleeping=0;}
  if(base<0||target<0)return;
+ st->neighbor_intent=base;
  NfhGpiPoint hp;
  if(st->neighbor_room!=target){
   int ri=neighbor_route_to(st,d,s,target);if(ri<0)return;
@@ -433,8 +611,8 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
  if(!nfh_runtime_find_hotspot(d,d->objects[cur].id,"neighbor",&hp)&&!nfh_runtime_find_hotspot(d,d->objects[cur].id,"woody",&hp))return;
  if(pig&&!strcmp(activity->id,"chili"))for(int i=0;i<s->rooms[target].actor_count;i++)if(!strcmp(s->rooms[target].actors[i].name,"chili"))hp.x+=s->rooms[target].actors[i].position.x;
  if(abs((int)st->neighbor_x-hp.x)>3){st->neighbor_x+=st->neighbor_x<hp.x?3:-3;floor_contact(st,d,s);return;}
- st->neighbor_x=hp.x;floor_contact(st,d,s);
- const NfhGpiObject*o=&d->objects[cur];int action=xml_action(o,activity->normal_action),wait=activity->normal_wait;
+ st->neighbor_x=hp.x;if(floor_contact(st,d,s)&&st->gameplay_visuals)return;
+ const NfhGpiObject*o=&d->objects[cur];int action=xml_action(o,activity->normal_action),wait=activity->normal_wait,pet_wait=0;
  /* Candle prank needs BOTH the source pickup of the explosive candle and the
     subsequent cake action (put_tnt/light_tnt/celebrate_boom). */
  if(diy&&!strcmp(activity->id,"anc/fuse")){
@@ -468,7 +646,7 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
   int actor=object_id(d,"neighbor");if(cur!=base&&actor>=0&&action>=0){
    /* Named fictional animation states from the original game, not real-world behavior. */
    const char*act=!strcmp(activity->id,"bed/hat")?"riphat":!strcmp(activity->id,"bed/medalbox")?"ratdance":!strcmp(activity->id,"bal/woodhorn")?"blowballoon":!strcmp(o->id,"bas/gun_loaded_plugged")?"shoot_loaded_plugged":!strcmp(o->id,"bas/gun_loaded")?"shoot_loaded":NULL;
-   if(act&&xml_action(&d->objects[actor],act)>=0){award_one(st,d,o->id);st->active_object[base]=-1;wait=130;}
+   if(act&&xml_action(&d->objects[actor],act)>=0){award_one(st,d,o->id);if(st->gameplay_visuals)visual_action(&st->neighbor_visual,d,st->neighbor_room,-1,1,&d->objects[actor],&d->objects[actor].actions[xml_action(&d->objects[actor],act)],0,3);st->active_object[base]=-1;wait=130;}
   }
  }else if(((laundry||fitness||hunt)&&!strcmp(activity->id,"bas/outlet"))||(diy&&!strcmp(activity->id,"bas/outlet_no_water"))){
   int actor=object_id(d,"neighbor");if(cur!=base&&actor>=0&&xml_action(&d->objects[actor],"electroshock")>=0&&xml_action(o,"repair")>=0){award_one(st,d,"bas/electrotrap");action=xml_action(o,"repair");st->active_object[base]=-1;}
@@ -507,7 +685,11 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
  }else if(pig&&!strcmp(activity->id,"kit/cookiebox")){
   st->pending_cookie=cur!=base&&action>=0;st->active_object[base]=-1;
  }else if(pig&&!strcmp(activity->id,"chili")){
-  if(st->pending_cookie&&xml_action(o,"get_hot")>=0&&xml_action(o,"spit_fire")>=0){award_one(st,d,"kit/cookiebox_hot");st->pending_cookie=0;action=xml_action(o,"spit_fire");wait=130;}
+  if(st->gameplay_visuals&&action>=0&&xml_action(o,"eat")>=0){
+   int hot=st->pending_cookie&&xml_action(o,"get_hot")>=0&&xml_action(o,"spit_fire")>=0;
+   pet_wait=pet_begin_feed(st,d,st->neighbor_room,hot);st->pending_cookie=0;
+   wait=action_time(d,"neighbor","give");
+  }else if(st->pending_cookie&&xml_action(o,"get_hot")>=0&&xml_action(o,"spit_fire")>=0){award_one(st,d,"kit/cookiebox_hot");st->pending_cookie=0;action=xml_action(o,"spit_fire");wait=130;}
  }else if(pig&&!strcmp(activity->id,"kit/babybottle")){
   st->pending_nitro=cur!=base&&action>=0;st->active_object[base]=-1;
  }else if(pig&&!strcmp(activity->id,"anc/pig")){
@@ -520,7 +702,16 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
  }else if(pig&&!strcmp(activity->id,"bed/bed")){
   int sleeping=object_id(d,"bed/bed_sleep");
   if(cur!=base&&xml_action(o,"repair")>=0&&xml_action(o,"sleep")>=0)award_one(st,d,"bed/bed_pins");
-  if(sleeping>=0&&xml_action(&d->objects[sleeping],"sleep")>=0){st->active_object[base]=sleeping;st->npc_sleeping=1;wait=atoi(d->objects[sleeping].actions[xml_action(&d->objects[sleeping],"sleep")].time)*5;action=-1;}
+  if(sleeping>=0&&xml_action(&d->objects[sleeping],"sleep")>=0){
+   const NfhGpiObject*bed=&d->objects[sleeping];const NfhGpiAction*sleep=&bed->actions[xml_action(bed,"sleep")];
+   int pins=cur!=base&&xml_action(o,"sleep")>=0;
+   st->npc_sleeping=1;wait=atoi(sleep->time)*5;action=-1;
+   if(st->gameplay_visuals){
+    if(!pins)st->active_object[base]=sleeping;
+    int enter=pig_bed_action(st,d,base,pins?o:bed,pins?"sleep":"enter",pins?2:1);
+    st->peep_anim=NFH_PIG_BED_ENTER;wait=enter>0?enter:1;st->action_reaction=0;
+   }else st->active_object[base]=sleeping;
+  }
  }else if(pig&&!strcmp(activity->id,"bed/alarmclock")){
   int bed=object_id(d,"bed/bed"),sleep=object_id(d,"bed/bed_sleep");
   if(cur!=base&&sleep>=0&&xml_action(&d->objects[sleep],"hit_cactus")>=0&&action>=0){award_one(st,d,"bed/cactusclock");st->active_object[base]=-1;}
@@ -595,11 +786,82 @@ static void routine_neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*
    if(paper>=0&&st->opened[paper]==2&&xml_action(o,"nopaper")>=0){award_one(st,d,"toiletpaper");action=xml_action(o,"nopaper");}
   }
  }
- if(action>=0){const NfhGpiAction*a=&o->actions[action];int t=atoi(a->time);if(t>0)wait=t*5;strncpy(st->last_action,a->name,NFH_GPI_NAME_MAX-1);}
- if(!strcmp(activity->id,"lir/sofa")&&cur==base){st->peep_anim=1;wait=800;}
+ if(action>=0){const NfhGpiAction*a=&o->actions[action];int t=atoi(a->time);if(t>0)wait=t*5;strncpy(st->last_action,a->name,NFH_GPI_NAME_MAX-1);
+  if(st->gameplay_visuals){visual_action(&st->neighbor_visual,d,st->neighbor_room,base,1,o,a,wait,st->action_reaction?2:1);if(st->neighbor_visual.left)wait=st->neighbor_visual.total;}
+ }
+ else if(st->gameplay_visuals&&wait>0&&!st->npc_sleeping&&(strcmp(activity->id,"lir/sofa")||cur!=base)){
+  int actor=object_id(d,"neighbor");const NfhGpiAction*aa=actor>=0&&activity->normal_action?find_action(&d->objects[actor],"neighbor",activity->normal_action):NULL;
+  if(!st->action_reaction&&aa)visual_action(&st->neighbor_visual,d,st->neighbor_room,-1,1,&d->objects[actor],aa,wait,1);
+  else {
+   const char*fallback=st->action_reaction?"shout0":activity->normal_action&&action_time(d,"neighbor",activity->normal_action)?activity->normal_action:"use_mid";
+   start_visual(&st->neighbor_visual,d,st->neighbor_room,base,1,fallback,"","",wait,st->action_reaction?2:1);
+  }
+  if(st->neighbor_visual.left)wait=st->neighbor_visual.total;
+ }
+ if(!strcmp(activity->id,"lir/sofa")&&cur==base&&(!st->gameplay_visuals||!st->neighbor_visual.left)){st->peep_anim=1;wait=800;}
+ if(st->gameplay_visuals&&st->action_reaction==2&&(!st->neighbor_visual.left||!strcmp(st->neighbor_visual.actor,"use_mid")||!strcmp(st->neighbor_visual.actor,"use_low"))){start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,"shout0","","",0,2);if(st->neighbor_visual.left>wait)wait=st->neighbor_visual.left;}
+ if(pet_wait>wait)wait=pet_wait;
+ st->action_reaction=0;
  st->peep_duration=st->peep_wait=wait;if(!phone_interrupt)st->peep_stage=(st->peep_stage+1)%count;
 }
-static void neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){if(!st->has_neighbor||st->phase!=NFH_RT_PLAYING)return;if(neighbor_alarm(st,d,s))return;
+static int chase_neighbor(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){
+ if(!st->gameplay_visuals||st->entry_active)return 0;
+ if(st->chase_state==3){if(!st->neighbor_visual.left){st->phase=NFH_RT_CAUGHT;st->chase_state=0;}return 1;}
+ int here=st->room==st->neighbor_room&&!st->player_door.left&&!st->neighbor_door.left;
+ int dx=(int)(st->x-st->neighbor_x);
+ if(!st->chase_state){
+  if(!here||st->hidden||st->npc_sleeping||(st->neighbor_visual.priority>=2&&st->neighbor_visual.left))return 0;
+  /* The supplied reference demo woody_check_caught uses same room,
+     neither actor inside a door, Woody not hidden. No distance/facing reprieve. */
+  st->chase_state=1;st->chase_timer=600;st->peep_wait=0;st->peep_anim=0;
+  st->neighbor_facing=dx<0?-1:1;
+  memset(&st->neighbor_visual,0,sizeof(st->neighbor_visual));
+  start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,dx<0?"discover3":"discover1","","",0,4);
+  if(!st->woody_stun){memset(&st->woody_visual,0,sizeof st->woody_visual);start_visual(&st->woody_visual,d,st->room,-1,0,dx<0?"fear3":"fear1","","",0,4);}
+  st->door_queued=NFH_RT_NONE;
+  return 1;
+ }
+ if(st->chase_state==1){if(st->neighbor_visual.left)return 1;st->chase_state=2;}
+ if(--st->chase_timer<=0||st->hidden){
+  st->chase_state=0;st->chase_timer=0;
+  if(!st->woody_stun&&st->woody_visual.priority>=4)memset(&st->woody_visual,0,sizeof st->woody_visual);
+  start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,"search","","",0,3);return 1;
+ }
+ if(!here){if(st->room!=st->neighbor_room)npc_go_to(st,d,s,st->room);return 1;}
+ if(abs(dx)>30){st->neighbor_facing=dx<0?-1:1;st->neighbor_x+=dx<0?-6.0f:6.0f;return 1;}
+ st->chase_state=3;memset(&st->neighbor_visual,0,sizeof(st->neighbor_visual));
+ start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,dx<0?"kill3":"kill1","","",0,4);
+ return 1;
+}
+/* Floor near-object triggers belong to the actor's world position, not its chosen task.
+ * A chasing neighbor walks on exactly the same floor as a routine neighbor. */
+static int floor_reaction_before_chase(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){
+ if(!st->gameplay_visuals||st->neighbor_door.left||st->chase_state==3||(st->neighbor_visual.left&&st->neighbor_visual.priority>=2&&st->chase_state!=1))return 0;
+ for(int i=0;i<d->recipe_count;i++){
+  if(!st->floor_placed[i]||!st->recipe_ready[i]||st->recipe_triggered[i]||!d->recipes[i].trick||recipe_room(d,s,i)!=st->neighbor_room)continue;
+  for(int j=0;j<d->trigger_count;j++){
+   const NfhGpiTrigger*t=&d->triggers[j];
+   if(strcmp(t->actor,"neighbor")||strcmp(t->position,"nearobj")||strcmp(t->object,d->recipes[i].target))continue;
+   NfhGpiPoint p;if(!nfh_runtime_find_hotspot(d,t->object,"neighbor",&p)&&!nfh_runtime_find_hotspot(d,t->object,"woody",&p))continue;
+   /* Use the same source near-object range as react_room().
+    A kill checks <=30px from Woody; 28px around a +25px trap hotspot
+    let the kill win before a physically overlapping slip could trigger. */
+   if(abs((int)st->neighbor_x-(p.x+st->floor_placed_x[i]))>55)continue;
+   st->recipe_triggered[i]=1;count_trick(st,d,trick_for_target(d,d->recipes[i].target));
+   st->neighbor_x=(float)st->floor_placed_x[i];st->chase_state=0;st->chase_timer=0;
+   if(!st->woody_stun&&st->woody_visual.priority>=4)memset(&st->woody_visual,0,sizeof st->woody_visual);
+   memset(&st->neighbor_visual,0,sizeof(st->neighbor_visual));
+   start_visual(&st->neighbor_visual,d,st->neighbor_room,-1,1,st->neighbor_facing<0?"slip3":"slip1","","",0,3);
+   st->action_reaction=0;
+   return 1;
+  }
+ }
+ return 0;
+}
+static void neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){if(!st->has_neighbor||st->phase!=NFH_RT_PLAYING)return;if(st->gameplay_visuals&&st->neighbor_visual.priority>=3&&st->neighbor_visual.left&&st->chase_state==0)return;
+ if(floor_reaction_before_chase(st,d,s))return;
+ if(chase_neighbor(st,d,s))return;
+ if(neighbor_alarm(st,d,s))return;
  if(!strcmp(d->id,"level_DIY")){routine_neighbor_step(st,d,s,diy_routine,sizeof(diy_routine)/sizeof(*diy_routine));return;}
  if(!strcmp(d->id,"level_hunter")){routine_neighbor_step(st,d,s,hunter_routine,sizeof(hunter_routine)/sizeof(*hunter_routine));return;}
  if(!strcmp(d->id,"level_laundry")){routine_neighbor_step(st,d,s,laundry_routine,sizeof(laundry_routine)/sizeof(*laundry_routine));return;}
@@ -614,6 +876,8 @@ static void neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const 
  if(!strcmp(d->id,"level_pie")){routine_neighbor_step(st,d,s,pie_routine,sizeof(pie_routine)/sizeof(*pie_routine));return;}
  if(!strcmp(d->id,"level_piano")){routine_neighbor_step(st,d,s,piano_routine,sizeof(piano_routine)/sizeof(*piano_routine));return;}
  if(!strcmp(d->id,"level_bath")){routine_neighbor_step(st,d,s,bath_routine,sizeof(bath_routine)/sizeof(*bath_routine));return;}if(st->neighbor_event_index<st->neighbor_event_count){NfhRuntimeNeighborEvent*e=&st->neighbor_events[st->neighbor_event_index];
+ st->neighbor_intent=e->object;
+ if(st->gameplay_visuals&&st->neighbor_visual.left>0)return;
  if(e->object<0){
   int ri=e->target;
   if(ri>=0&&ri<d->recipe_count&&st->floor_placed[ri]&&!st->recipe_triggered[ri]){
@@ -624,7 +888,10 @@ static void neighbor_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const 
    }
   }
   st->neighbor_event_index++;if(st->neighbor_event_index>=st->neighbor_event_count){st->neighbor_event_count=0;st->neighbor_event_index=0;st->patrol_timer=240;}return;
- }int current=current_object(st,e->object);const NfhGpiObject*o=&d->objects[current];if(e->action<0||e->action>=o->action_count){st->neighbor_event_index++;return;}NfhGpiPoint p;if(!nfh_runtime_find_hotspot(d,o->id,"neighbor",&p)&&!nfh_runtime_find_hotspot(d,o->id,"woody",&p)){st->neighbor_event_index++;return;}if(abs((int)st->neighbor_x-p.x)>3){st->neighbor_x+=(st->neighbor_x<p.x)?3.0f:-3.0f;return;}st->neighbor_x=(float)p.x;const NfhGpiAction*a=&o->actions[e->action];strncpy(st->last_action,a->name,NFH_GPI_NAME_MAX-1);int duration=atoi(a->time);st->action_frames=duration>0?duration*60:30;react_room(st,d,s,st->neighbor_room,e->object);if(e->target>=0&&e->target<d->object_count)st->active_object[e->object]=e->target;st->neighbor_event_index++;if(st->neighbor_event_index>=st->neighbor_event_count){st->neighbor_event_count=0;st->neighbor_event_index=0;st->patrol_timer=240;}return;}if(st->patrol_timer>0){--st->patrol_timer;return;}const NfhPcRoom*r=&s->rooms[st->neighbor_room];int choice=neighbor_next_route(st,d,s);if(choice<0){st->neighbor_visit_mask=1u<<st->neighbor_room;choice=neighbor_next_route(st,d,s);}if(choice>=0){const NfhPcEntity*route=&r->neighbors[choice];int dest=room_by_id(s,route->name);if(st->animate_doors&&door_is_reserved(s,&st->player_door,route))return;if(dest>=0){NfhGpiPoint spawn;float x=s->rooms[dest].path_start.x;if(nfh_runtime_find_hotspot(d,route->door_out,"neighbor_out",&spawn)||nfh_runtime_find_hotspot(d,route->door_out,"neighbor",&spawn))x=spawn.x;st->neighbor_previous=st->neighbor_room;st->neighbor_room=dest;st->neighbor_visit_mask|=1u<<dest;st->neighbor_x=x;prepare_neighbor_events(st,d,s,dest);if(!st->neighbor_event_count)react_room(st,d,s,dest,-1);}}if(!st->neighbor_event_count)st->patrol_timer=240;}
+ }int current=current_object(st,e->object);const NfhGpiObject*o=&d->objects[current];if(e->action<0||e->action>=o->action_count){st->neighbor_event_index++;return;}NfhGpiPoint p;if(!nfh_runtime_find_hotspot(d,o->id,"neighbor",&p)&&!nfh_runtime_find_hotspot(d,o->id,"woody",&p)){st->neighbor_event_index++;return;}if(abs((int)st->neighbor_x-p.x)>3){st->neighbor_x+=(st->neighbor_x<p.x)?3.0f:-3.0f;return;}st->neighbor_x=(float)p.x;const NfhGpiAction*a=&o->actions[e->action];strncpy(st->last_action,a->name,NFH_GPI_NAME_MAX-1);int duration=atoi(a->time);st->action_frames=duration>0?duration*60:30;if(st->gameplay_visuals)visual_action(&st->neighbor_visual,d,st->neighbor_room,e->object,1,o,a,duration*5,1);react_room(st,d,s,st->neighbor_room,e->object);if(e->target>=0&&e->target<d->object_count)st->active_object[e->object]=e->target;st->neighbor_event_index++;if(st->neighbor_event_index>=st->neighbor_event_count){st->neighbor_event_count=0;st->neighbor_event_index=0;st->patrol_timer=240;}return;}if(st->patrol_timer>0){--st->patrol_timer;return;}const NfhPcRoom*r=&s->rooms[st->neighbor_room];int choice=neighbor_next_route(st,d,s);if(choice<0){st->neighbor_visit_mask=1u<<st->neighbor_room;choice=neighbor_next_route(st,d,s);}if(choice>=0){const NfhPcEntity*route=&r->neighbors[choice];int dest=room_by_id(s,route->name);
+ if(st->gameplay_visuals){NfhGpiPoint hp;st->neighbor_intent=object_id(d,route->door_in);if(nfh_runtime_find_hotspot(d,route->door_in,"neighbor",&hp)&&abs((int)st->neighbor_x-hp.x)>3){st->neighbor_x+=st->neighbor_x<hp.x?3:-3;floor_contact(st,d,s);return;}}
+ if(st->animate_doors&&door_is_reserved(s,&st->player_door,route))return;
+ if(dest>=0){NfhGpiPoint spawn;float x=s->rooms[dest].path_start.x;if(nfh_runtime_find_hotspot(d,route->door_out,"neighbor_out",&spawn)||nfh_runtime_find_hotspot(d,route->door_out,"neighbor",&spawn))x=spawn.x;st->neighbor_previous=st->neighbor_room;st->neighbor_room=dest;st->neighbor_visit_mask|=1u<<dest;st->neighbor_x=x;prepare_neighbor_events(st,d,s,dest);if(!st->neighbor_event_count)react_room(st,d,s,dest,-1);}}if(!st->neighbor_event_count)st->patrol_timer=240;}
 /* The original demo starts Woody outside the house and walks him left
    under STATE_LEVEL_START, rather than requiring manual offscreen movement.
    Only the PSP front end opts into this; XML coordinates are unchanged. */
@@ -644,11 +911,21 @@ int nfh_runtime_time_left(const NfhEpisodeRuntime*st,const NfhGameplayEpisode*d)
     At 60 gameplay frames/sec each source tick spans 5 rendered updates. */
  int left=d->time_source_ticks*5-nfh_runtime_play_frames(st);return left<0?0:left;
 }
-int nfh_runtime_init(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){if(!st||!d||!s||d->room_count!=s->room_count||d->start_room<0||d->start_room>=s->room_count)return 0;memset(st,0,sizeof(*st));for(int i=0;i<NFH_GPI_MAX_OBJECTS;i++)st->active_object[i]=-1;st->phase=NFH_RT_PLAYING;st->alarm_room=-1;st->pet_alarm_room=-1;st->room=d->start_room;st->x=d->start_position.x;st->route_hint=-1;st->target_hint=-1;st->neighbor_room=st->room;st->neighbor_previous=-1;st->neighbor_visit_mask=1u<<st->room;st->patrol_timer=240;for(int i=0;i<s->room_count;i++)if(strcmp(d->rooms[i].id,s->rooms[i].id))return 0;for(int r=0;r<s->room_count;r++)for(int a=0;a<s->rooms[r].actor_count;a++)if(!strcmp(s->rooms[r].actors[a].name,"neighbor")){st->has_neighbor=1;st->neighbor_room=r;st->neighbor_visit_mask=1u<<r;st->neighbor_x=s->rooms[r].actors[a].position.x;st->patrol_timer=240;}for(int i=0;i<d->trick_count;i++){int found=0;for(int j=0;j<d->recipe_count;j++)if(recipe_maps_trick(&d->recipes[j],d->tricks[i].name)){found=1;break;}if(!found)st->unsupported_tricks++;}for(int j=0;j<d->recipe_count;j++)if(d->recipes[j].trick&&!d->recipes[j].reachable)st->unsupported_tricks++;if(source_walk_tutorial(d))st->unsupported_tricks=0;activate_room_triggers(st,d,s);return 1;}
+int nfh_runtime_init(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s){if(!st||!d||!s||d->room_count!=s->room_count||d->start_room<0||d->start_room>=s->room_count)return 0;memset(st,0,sizeof(*st));for(int i=0;i<NFH_GPI_MAX_OBJECTS;i++)st->active_object[i]=-1;st->phase=NFH_RT_PLAYING;st->alarm_room=-1;st->pet_alarm_room=-1;st->pet_visual_room=-1;st->neighbor_facing=1;st->neighbor_intent=-1;st->room=d->start_room;st->x=d->start_position.x;st->route_hint=-1;st->target_hint=-1;st->neighbor_room=st->room;st->neighbor_previous=-1;st->neighbor_visit_mask=1u<<st->room;st->patrol_timer=240;for(int i=0;i<s->room_count;i++)if(strcmp(d->rooms[i].id,s->rooms[i].id))return 0;for(int r=0;r<s->room_count;r++)for(int a=0;a<s->rooms[r].actor_count;a++)if(!strcmp(s->rooms[r].actors[a].name,"neighbor")){st->has_neighbor=1;st->neighbor_room=r;st->neighbor_visit_mask=1u<<r;st->neighbor_x=s->rooms[r].actors[a].position.x;st->patrol_timer=240;}for(int i=0;i<d->trick_count;i++){int found=0;for(int j=0;j<d->recipe_count;j++)if(recipe_maps_trick(&d->recipes[j],d->tricks[i].name)){found=1;break;}if(!found)st->unsupported_tricks++;}for(int j=0;j<d->recipe_count;j++)if(d->recipes[j].trick&&!d->recipes[j].reachable)st->unsupported_tricks++;if(source_walk_tutorial(d))st->unsupported_tricks=0;activate_room_triggers(st,d,s);return 1;}
 void nfh_runtime_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhPcScene*s,NfhRuntimeInput in){if(!st||!d||!s)return;if(in==NFH_RT_CANCEL&&(st->phase==NFH_RT_WON||st->phase==NFH_RT_CAUGHT||st->phase==NFH_RT_BELOW_QUOTA)){int time_mode=st->time_limit_on;nfh_runtime_init(st,d,s);st->time_limit_on=time_mode;return;}if(in==NFH_RT_PAUSE&&(st->phase==NFH_RT_PLAYING||st->phase==NFH_RT_PAUSED)){st->phase=st->phase==NFH_RT_PAUSED?NFH_RT_PLAYING:NFH_RT_PAUSED;return;}if(st->phase!=NFH_RT_PLAYING)return;
  const int entry_tick=st->entry_active;
+ if(st->woody_visual.left>0)--st->woody_visual.left;
+ if(st->neighbor_visual.left>0)--st->neighbor_visual.left;
+ if(st->woody_stun>0){--st->woody_stun;if(!st->woody_visual.left&&st->woody_stun>0)start_visual(&st->woody_visual,d,st->room,-1,0,st->pet_visual_direction<0?"fear1_loop":"fear3_loop","","",st->woody_stun,4);}
+ const int input_locked=st->gameplay_visuals&&!entry_tick&&(st->woody_stun||st->woody_visual.left||st->chase_state);
+ if(input_locked){in=NFH_RT_NONE;st->door_queued=NFH_RT_NONE;}
+ /* Original demo locks Woody into fear immediately upon discovery.
+    Keep that state while the neighbor finishes the catch approach. */
+ if(st->gameplay_visuals&&(st->chase_state==1||st->chase_state==2)&&!st->woody_stun&&!st->woody_visual.left){
+  start_visual(&st->woody_visual,d,st->room,-1,0,st->x<st->neighbor_x?"fear3_loop":"fear1_loop","","",0,4);
+ }
  if(entry_tick){++st->entry_elapsed;in=st->room==d->start_room&&!st->player_door.left?NFH_RT_WALK_LEFT:NFH_RT_NONE;st->sneaking=0;}
- if(st->animate_doors){if(st->player_door.left>0){if(in!=NFH_RT_NONE&&!st->door_pending_exit)st->door_queued=in;in=NFH_RT_NONE;--st->player_door.left;if(!st->player_door.left)activate_room_triggers(st,d,s);}else if(st->door_queued!=NFH_RT_NONE){if(in==NFH_RT_NONE)in=st->door_queued;st->door_queued=NFH_RT_NONE;}}
+ if(st->animate_doors){if(st->player_door.left>0){if(in!=NFH_RT_NONE&&!st->door_pending_exit)st->door_queued=in;in=NFH_RT_NONE;--st->player_door.left;if(!st->player_door.left)activate_room_triggers(st,d,s);}else if(st->door_queued!=NFH_RT_NONE){if(!input_locked&&in==NFH_RT_NONE)in=st->door_queued;st->door_queued=NFH_RT_NONE;}}
  if(st->hidden && (in==NFH_RT_WALK_LEFT||in==NFH_RT_WALK_RIGHT||in==NFH_RT_MOVE_UP||in==NFH_RT_MOVE_DOWN)) in=NFH_RT_NONE;
   if(in==NFH_RT_WALK_LEFT||in==NFH_RT_WALK_RIGHT){
     int side=in==NFH_RT_WALK_LEFT?-1:1;
@@ -676,7 +953,7 @@ void nfh_runtime_step(NfhEpisodeRuntime*st,const NfhGameplayEpisode*d,const NfhP
 /* Square with inventory active: apply selected item to a nearby source object
    when its XML combination matches; otherwise attempt the room/floor recipe. */
 if(in==NFH_RT_USE_ITEM&&st->inventory_count&&!st->hidden&&!strcmp(d->id,"level_hunter")&&!strcmp(st->inventory[st->selected_item].name,"dogwhistle")){
- for(int r=0;r<s->room_count;r++)if(pet_in_room(s,r)==35){st->pet_alarm_room=r;st->pet_alarm_frames=175;st->pet_cooldown=415;st->alarm_room=r;st->alarm_search=0;st->peep_wait=0;break;}
+ for(int r=0;r<s->room_count;r++)if(pet_in_room(s,r)==35){if(st->gameplay_visuals){pet_begin_wake(st,d,s,r,35);woody_action(st,d,-1,NULL,"","whistle");}else{st->pet_alarm_room=r;st->pet_alarm_frames=175;st->pet_cooldown=415;st->alarm_room=r;st->alarm_search=0;st->peep_wait=0;}break;}
  in=NFH_RT_NONE;
 }
 if(in==NFH_RT_USE_ITEM&&st->inventory_count&&!st->hidden){
@@ -694,19 +971,19 @@ if(in==NFH_RT_USE_ITEM&&st->inventory_count&&!st->hidden){
 if(in==NFH_RT_FLOOR&&st->inventory_count&&!st->hidden)apply_recipes(st,d,-1,s->rooms[st->room].id,0);
 if(in==NFH_RT_LEFT){st->x-=st->sneaking?2:4;st->target_hint=-1;st->route_hint=-1;}if(in==NFH_RT_RIGHT){st->x+=st->sneaking?2:4;st->target_hint=-1;st->route_hint=-1;}const NfhPcRoom*r=&s->rooms[st->room];float lo=r->path_start.x<r->path_end.x?r->path_start.x:r->path_end.x,hi=r->path_start.x>r->path_end.x?r->path_start.x:r->path_end.x;if(st->x<lo)st->x=lo;if(st->x>hi)st->x=hi;if(in==NFH_RT_NEXT_ITEM&&st->inventory_count)st->selected_item=(st->selected_item+1)%st->inventory_count;if(in==NFH_RT_PREV_ITEM&&st->inventory_count)st->selected_item=(st->selected_item+st->inventory_count-1)%st->inventory_count;if(in==NFH_RT_TARGET_NEXT)cycle_target(st,d,s,1);if(in==NFH_RT_TARGET_PREV)cycle_target(st,d,s,-1);
  if(in==NFH_RT_ROUTE_NEXT||in==NFH_RT_ROUTE_PREV){cycle_route(st,d,s,in==NFH_RT_ROUTE_NEXT?1:-1);}
- if(in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY){int primary=in==NFH_RT_PRIMARY;int oi=-1,od=999,ri=-1,rd=999;nearest_object(st,d,s,&oi,&od);nearest_route(st,d,s,&ri,&rd);if(st->target_hint>=0&&object_distance(st,d,s,st->target_hint)<=42){oi=st->target_hint;od=object_distance(st,d,s,oi);}int explicit_route=st->route_hint>=0&&route_distance(st,d,s,st->route_hint)<=24;if(explicit_route){ri=st->route_hint;rd=route_distance(st,d,s,ri);}if(!(primary&&st->hidden)&&ri>=0&&rd<=24&&(explicit_route||oi<0||(st->target_hint<0&&rd<od))){route_player(st,d,s,ri);}else if(oi>=0&&od<=42){int effective=current_object(st,oi);NfhGpiObject*o=&((NfhGameplayEpisode*)d)->objects[effective];if(st->hidden&&primary){}else if(object_has_flag(o,"hideout")){if(!primary)st->hidden=!st->hidden;}else if(o->content_count&&st->opened[oi]<2){if(object_has_flag(o,"container")&&!st->opened[oi])st->opened[oi]=1;else collect_contents(st,o,oi);}else if(!primary||primary_object_action(st,d,oi,s->rooms[st->room].id)){set_action(st,o);apply_recipes(st,d,oi,s->rooms[st->room].id,primary);}}else if(!primary&&st->inventory_count){for(int ri2=0;ri2<d->recipe_count;ri2++){const NfhGpiRecipe*rec=&d->recipes[ri2];int room_condition=0,item_ok=0;for(int j=0;j<rec->ingredient_count;j++){if(!strcmp(rec->ingredients[j].name,s->rooms[st->room].id))room_condition=1;if(nfh_runtime_item_count(st,rec->ingredients[j].name)>0)item_ok=1;}if(room_condition&&item_ok)apply_recipes(st,d,-1,s->rooms[st->room].id,0);}}}
- pet_noise(st,s,in==NFH_RT_LEFT||in==NFH_RT_RIGHT||in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY||in==NFH_RT_USE_ITEM||in==NFH_RT_FLOOR);
+ if(in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY){int primary=in==NFH_RT_PRIMARY;int oi=-1,od=999,ri=-1,rd=999;nearest_object(st,d,s,&oi,&od);nearest_route(st,d,s,&ri,&rd);if(st->target_hint>=0&&object_distance(st,d,s,st->target_hint)<=42){oi=st->target_hint;od=object_distance(st,d,s,oi);}int explicit_route=st->route_hint>=0&&route_distance(st,d,s,st->route_hint)<=24;if(explicit_route){ri=st->route_hint;rd=route_distance(st,d,s,ri);}if(!(primary&&st->hidden)&&ri>=0&&rd<=24&&(explicit_route||oi<0||(st->target_hint<0&&rd<od))){route_player(st,d,s,ri);}else if(oi>=0&&od<=42){int effective=current_object(st,oi);NfhGpiObject*o=&((NfhGameplayEpisode*)d)->objects[effective];if(st->hidden&&primary){}else if(object_has_flag(o,"hideout")){if(!primary)st->hidden=!st->hidden;}else if(o->content_count&&st->opened[oi]<2){if(object_has_flag(o,"container")&&!st->opened[oi]){st->opened[oi]=1;if(st->gameplay_visuals)woody_action(st,d,oi,o,"open","use_mid");}else {collect_contents(st,o,oi);if(st->gameplay_visuals)woody_action(st,d,oi,o,"take","take0");}}else if(!primary||primary_object_action(st,d,oi,s->rooms[st->room].id)){set_action(st,o);apply_recipes(st,d,oi,s->rooms[st->room].id,primary);}}else if(!primary&&st->inventory_count){for(int ri2=0;ri2<d->recipe_count;ri2++){const NfhGpiRecipe*rec=&d->recipes[ri2];int room_condition=0,item_ok=0;for(int j=0;j<rec->ingredient_count;j++){if(!strcmp(rec->ingredients[j].name,s->rooms[st->room].id))room_condition=1;if(nfh_runtime_item_count(st,rec->ingredients[j].name)>0)item_ok=1;}if(room_condition&&item_ok)apply_recipes(st,d,-1,s->rooms[st->room].id,0);}}}
+ pet_noise(st,d,s,in==NFH_RT_LEFT||in==NFH_RT_RIGHT||in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY||in==NFH_RT_USE_ITEM||in==NFH_RT_FLOOR);
  if(!st->player_door.left)walk_tutorial_step(st,d,s);
  if(st->action_frames>0) --st->action_frames;
  ++st->frame;
  int door_nr=st->neighbor_room;float door_nx=st->neighbor_x;
  /* Original intro activates the neighbor 154 ticks after auto entry begins. */
- if(!entry_tick||st->entry_elapsed>=154){if(st->neighbor_door.left>0)--st->neighbor_door.left;else {neighbor_step(st,d,s);if(st->animate_doors&&st->neighbor_room!=door_nr){int r=door_route_for(d,s,door_nr,st->neighbor_room,door_nx);begin_door(&st->neighbor_door,d,s,door_nr,st->neighbor_room,r,1);}}}
+ if(!entry_tick||st->entry_elapsed>=154){if(st->neighbor_door.left>0)--st->neighbor_door.left;else {neighbor_step(st,d,s);if(st->animate_doors&&st->neighbor_room!=door_nr){int r=door_route_for(d,s,door_nr,st->neighbor_room,door_nx);begin_door(&st->neighbor_door,d,s,door_nr,st->neighbor_room,r,1);}if(st->neighbor_room==door_nr&&st->neighbor_x!=door_nx)st->neighbor_facing=st->neighbor_x>door_nx?1:-1;}}
  if(entry_tick){if(st->room!=d->start_room&&!st->player_door.left){st->entry_active=0;st->gameplay_start_frame=st->frame;st->door_queued=NFH_RT_NONE;}return;}
  if(st->door_pending_exit&&!st->player_door.left){st->door_pending_exit=0;st->phase=st->score>=d->min_quota?NFH_RT_WON:NFH_RT_BELOW_QUOTA;return;}
- if(st->npc_sleeping&&st->room==st->neighbor_room&&!st->hidden&&!st->sneaking&&(in==NFH_RT_LEFT||in==NFH_RT_RIGHT||in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY||in==NFH_RT_USE_ITEM||in==NFH_RT_FLOOR)){st->npc_sleeping=0;st->peep_wait=0;st->phase=NFH_RT_CAUGHT;}
- if(st->phase==NFH_RT_PLAYING)anger_step(st);
- if(st->has_neighbor&&!st->npc_sleeping&&!st->hidden&&!st->player_door.left&&!st->neighbor_door.left&&st->room==st->neighbor_room&&abs((int)(st->x-st->neighbor_x))<55)st->phase=NFH_RT_CAUGHT;
+ if(st->npc_sleeping&&st->room==st->neighbor_room&&!st->hidden&&!st->sneaking&&(in==NFH_RT_LEFT||in==NFH_RT_RIGHT||in==NFH_RT_INTERACT||in==NFH_RT_PRIMARY||in==NFH_RT_USE_ITEM||in==NFH_RT_FLOOR)){if(st->gameplay_visuals&&!strcmp(d->id,"level_pig"))clear_pig_sleep(st,d);else {st->npc_sleeping=0;st->peep_wait=0;}if(st->gameplay_visuals){st->chase_state=2;st->chase_timer=600;}else st->phase=NFH_RT_CAUGHT;}
+ if(st->phase==NFH_RT_PLAYING){anger_step(st);if(st->gameplay_visuals)complete_check(st,d);}
+ if(!st->gameplay_visuals&&st->has_neighbor&&!st->npc_sleeping&&!st->hidden&&!st->player_door.left&&!st->neighbor_door.left&&st->room==st->neighbor_room&&abs((int)(st->x-st->neighbor_x))<55)st->phase=NFH_RT_CAUGHT;
  if(st->phase==NFH_RT_PLAYING&&nfh_runtime_time_left(st,d)==0){
    st->phase=st->score>=d->min_quota?NFH_RT_WON:NFH_RT_BELOW_QUOTA;st->result_by_timer=1;
  }
