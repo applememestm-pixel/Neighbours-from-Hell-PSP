@@ -467,6 +467,7 @@ void g2dEnd() {
             sceGuClutLoad(n_blocks, obj_tex->palette);
         }
 
+        sceGuTexFilter(obj_use_tex_linear?GU_LINEAR:GU_NEAREST,obj_use_tex_linear?GU_LINEAR:GU_NEAREST);
         sceGuTexMode(obj_tex->format, 0, 0, (obj_tex->swizzled ? 1 : 0));
         sceGuTexImage(0, obj_tex->tw, obj_tex->th, obj_tex->tw, obj_tex->data);
         
@@ -858,7 +859,7 @@ void g2dSetCropWHRelative(int w, int h) {
 void g2dResetTex() {
     if (obj_tex == NULL) return;
     obj_use_tex_repeat = false;
-    obj_use_tex_linear = false;
+    obj_use_tex_linear = true;
     if (obj_tex->can_blend) obj_use_blend = true;
 }
 

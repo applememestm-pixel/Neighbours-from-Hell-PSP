@@ -8,7 +8,7 @@ typedef enum { NFH_RT_PLAYING,NFH_RT_PAUSED,NFH_RT_WON,NFH_RT_CAUGHT,NFH_RT_BELO
 typedef enum { NFH_RT_NONE,NFH_RT_LEFT,NFH_RT_RIGHT,NFH_RT_INTERACT,NFH_RT_NEXT_ITEM,NFH_RT_PREV_ITEM,NFH_RT_PAUSE,NFH_RT_CANCEL,NFH_RT_ROUTE_NEXT,NFH_RT_ROUTE_PREV,NFH_RT_TARGET_NEXT,NFH_RT_TARGET_PREV,NFH_RT_FLOOR,NFH_RT_WALK_LEFT,NFH_RT_WALK_RIGHT,NFH_RT_MOVE_UP,NFH_RT_MOVE_DOWN,NFH_RT_HIDE,NFH_RT_INSPECT,NFH_RT_USE_ITEM,NFH_RT_PRIMARY } NfhRuntimeInput;
 typedef struct { char name[NFH_GPI_NAME_MAX]; int count; } NfhRuntimeItem;
 typedef struct { short object,action,target; } NfhRuntimeNeighborEvent;
-typedef enum {NFH_PET_SLEEP,NFH_PET_WAKE,NFH_PET_BARK,NFH_PET_FALL_ASLEEP,NFH_PET_FEED_WAIT,NFH_PET_EAT,NFH_PET_HOT,NFH_PET_FIRE} NfhPetPhase;
+typedef enum {NFH_PET_SLEEP,NFH_PET_WAKE,NFH_PET_BARK,NFH_PET_FALL_ASLEEP,NFH_PET_FEED_WAIT,NFH_PET_EAT,NFH_PET_HOT,NFH_PET_FIRE,NFH_PET_WHINE} NfhPetPhase;
 typedef struct { int left,total,room,base,priority; char actor[64],object[64],object_anim[64]; } NfhActorVisual;
 typedef struct { int from,to,route,src_kind,dst_kind,leave_frames,enter_frames,total,left; unsigned serial; } NfhDoorTransit;
 typedef struct {
@@ -45,9 +45,19 @@ typedef struct {
  NfhActorVisual woody_visual,neighbor_visual;
  /* Source pet visual stages, separate from movement/chase and score. */
  int pet_visual_room,pet_visual_kind,pet_visual_phase,pet_visual_left,pet_visual_total,pet_visual_direction,pet_visual_hot;
+ /* One-action storage choreography and deferred prank placement. Appended
+    to keep the v55 debug readback layout stable for existing fields. */
+ int pickup_stage,pickup_base,pickup_effective,pickup_room;
+ int prank_pending,prank_clicked,prank_room,prank_primary,prank_room_arg;
+ int score_changed_frame,auto_finish_pending,door_vertical_guard;
+ int pet_alarm_kind,prank_recipe;
+ int raw_score;
+
 } NfhEpisodeRuntime;
 /* Reference leveldata contains original 12 Hz durations (inferred from manual's
    five/six-minute season). Gameplay updates once per nominal 60 Hz vblank. */
+/* Exact local PC registration duration, in 60Hz frames; -1 if unmatched. */
+int nfh_runtime_source_action_frames(const NfhGameplayEpisode*,const NfhGpiObject*,const NfhGpiAction*);
 int nfh_runtime_time_left(const NfhEpisodeRuntime*,const NfhGameplayEpisode*);
 int nfh_runtime_start_entry(NfhEpisodeRuntime*,const NfhGameplayEpisode*,const NfhPcScene*);
 int nfh_runtime_play_frames(const NfhEpisodeRuntime*);
@@ -58,6 +68,8 @@ void nfh_runtime_step(NfhEpisodeRuntime *state,const NfhGameplayEpisode *data,co
 int nfh_runtime_item_count(const NfhEpisodeRuntime *state,const char *name);
 int nfh_runtime_find_hotspot(const NfhGameplayEpisode *data,const char *object_id,const char *hotspot_name,NfhGpiPoint *out);
 const char *nfh_runtime_pet_clip(const NfhEpisodeRuntime*);
+int nfh_runtime_logical_tricks(const NfhGameplayEpisode*,const NfhEpisodeRuntime*);
+int nfh_runtime_wc_running(const NfhEpisodeRuntime*,const NfhGameplayEpisode*);
 int nfh_runtime_reachable_tricks(const NfhGameplayEpisode *data);
 typedef enum { NFH_CTX_NONE,NFH_CTX_LOOK,NFH_CTX_OPEN,NFH_CTX_TAKE,NFH_CTX_USE,NFH_CTX_HIDE,NFH_CTX_LEAVE,NFH_CTX_DOOR,NFH_CTX_USE_ITEM } NfhContextAction;
 typedef struct { int button,action; const char *target; int pickup_count; const NfhGpiContent *pickup[NFH_GPI_MAX_CONTENTS]; const char *item; int use_floor; } NfhContextPrompt;

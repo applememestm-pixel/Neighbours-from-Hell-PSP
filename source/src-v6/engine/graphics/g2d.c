@@ -116,3 +116,11 @@ void g2d_DrawSprite(Sprite* spr, int x, int y) {
     g2dAdd();
     g2dEnd();
 }
+
+/* House tiles share exact display coordinates and must never sample padding. */
+void g2d_DrawImageNearest(g2dImage* tex,int x,int y,int w,int h){
+ if(!tex||w<=0||h<=0)return;
+ g2d_FlushBatch();g2dBeginRects(tex);g2dReset();g2dSetCoordMode(G2D_UP_LEFT);
+ g2dSetCoordXY(x,y);g2dSetCropXY(0,0);g2dSetCropWH(tex->w,tex->h);g2dSetScaleWH(w,h);
+ g2dSetTexLinear(false);g2dAdd();g2dEnd();
+}

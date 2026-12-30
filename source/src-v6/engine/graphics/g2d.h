@@ -19,6 +19,7 @@ g2dImage* g2d_LoadImage(const char* filename, g2dTexFormat pallete);
 void g2d_FreeImage(g2dImage* image);
 
 void g2d_Clear(g2dColor color);
+void g2d_DrawImageNearest(g2dImage* tex,int x,int y,int w,int h);
 void g2d_DrawImageExt(g2dImage* tex, int x, int y, int w, int h, g2dColor color, int srcx, int srcy, int srcw, int srch, int r, int a, g2dCoord_Mode mode);
 void g2d_DrawImage(g2dImage* tex, int x, int y, g2dColor color, int r, int a, g2dCoord_Mode mode);
 void g2d_DrawRectFilled(int x, int y, int w, int h, g2dColor color, int a);

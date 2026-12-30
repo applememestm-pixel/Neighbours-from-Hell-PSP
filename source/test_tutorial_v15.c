@@ -43,8 +43,7 @@ int main(void){
  load("tutorial_3");
  int base=nfh_gameplay_find_object(&d,"anc/ark_dummy"),actual=nfh_gameplay_find_object(&d,"anc/ark");
  assert(base>=0&&actual>=0&&st.active_object[base]==actual&&!st.inventory_count);
- nfh_runtime_step(&st,&d,&s,NFH_RT_INTERACT);assert(st.opened[base]==1&&!st.inventory_count);
- nfh_runtime_step(&st,&d,&s,NFH_RT_INTERACT);assert(nfh_runtime_item_count(&st,"marbles")==1);
+ nfh_runtime_step(&st,&d,&s,NFH_RT_INTERACT);assert(st.opened[base]==2&&nfh_runtime_item_count(&st,"marbles")==1);
  route("kit");walk(520);int ri=-1;
  for(int i=0;i<d.recipe_count;i++)if(!strcmp(d.recipes[i].target,"kit/marbles"))ri=i;
  assert(ri>=0);int place=(int)st.x;

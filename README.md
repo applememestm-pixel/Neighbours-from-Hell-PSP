@@ -1,26 +1,29 @@
-# Neighbours from Hell — PSP fan port v46 hotfix / CeZeOs
+# Neighbours from Hell PSP v60 — CeZeOs
+Source-only PSP fan port checkpoint, based on the tested local v59 runtime and the public v46 history. Maintainer: VPST from CeZeOs™ (https://t.me/ShadowIn_TheNight).
 
-Unofficial PSP homebrew engine, **VPST from CeZeOs™**, based on the MIT work by dntrnk. See [credits and licenses](THIRD_PARTY_NOTICES.md). The original game's rights remain with their holders.
+**No commercial game resources or soundtrack are supplied or downloaded by this repository.** Use your own authorized original local game resources and the privately assembled v59 data.
 
-## Download and install privately
-
-This package contains C source, an asset-free prebuilt PSP executable, offline tools and checksums. No commercial artwork, audio, screenshots, saves, disc images or extracted game-data bundles are included. It is not a standalone full game.
-
-The verified upgrade path requires **your own prepared v40** PSP folder, and the `gamedata` and `gfxdata` directories extracted from your authorized original PC copy. This release does not fetch those resources. Install Python 3, Pillow and NumPy (`requirements.txt`), then run:
-
+## Build
+Install PSPSDK and export PSPDEV, PATH as required by your local toolchain:
 ```sh
-python3 -m pip install -r requirements.txt
-python3 tools/assemble_v46_from_local.py /path/to/local-v40/NFH /path/to/private-v46/NFH --gamedata /path/to/gamedata --gfxdata /path/to/gfxdata
+export PSPDEV=/opt/pspdev
+export PATH="$PSPDEV/bin:$PATH"
+make -C source -j2
 ```
+This builds the code-only EBOOT. Keep it alongside your existing authorized local v59 data. Generate four newly required WC animation pages from your own extracted original graphics/XML:
+```sh
+python tools/import-wc-v60.py /path/to/authorized/local/original-reference source /path/to/private-overlay
+```
+The original reference root contains gamedata and gfxdata. Copy the four generated actions_v44/a0451..a0454.p44 files into the private game folder. The importer checks existing generated metadata and will not change a matching v60 source header. Requires Python and Pillow. It does not download assets. Apply only to a separate local game copy and preserve saves; never put the asset overlay into a public repository.
 
-The input stays unchanged. The tool locally rebuilds animation textures, checks the original frame packing and every generated file against the tested SHA-256 manifest, and preserves the locally supplied XMB assets, saves and audio. It refuses incompatible inputs and creates the new output folder only after verification. No PSPSDK required for this upgrade. Back up your current PSP folder, copy the private output under `PSP/GAME/` on a homebrew-capable PSP and safely eject. Do not upload or distribute the private assembled output.
+## v60 fixes
+- Laxative reaction interrupts the normal Sofa seating loop, follows the WC route at source run speed using authored WC clips, resumes routine.
+- Authoritative rating capped at 100; internal raw rating tracked separately for debugging, animation and score presentation are allowed to settle.
+- Floor contacts retain actual NPC position and source hotspot; no teleport onto trap origin.
+- Thought icon alpha bounds are fit to fixed HUD dimensions without distorting icon aspect.
+- House tiles share exact endpoints; nearest only for house tiles. Source layer-2 furniture draws before side-door composite, preserving layer-3 ownership.
 
-If you have an older prepared version: use the historical **v40 main branch** and its installer first. A fresh installer from a bare PC disc is not complete; the intermediate local importer is in `tools/import-pc/`. No one-click fresh installation or original game artwork is included here.
+See docs/QA-v60.md for evidence and remaining limitations. Original commercial HAL exact timing and all conditional paths are not claimed equivalent. Public source does not include game binaries, imported art, original audio, game-data bundles, game saves, or private QA captures. Existing older releases/branches remain untouched.
 
-## Build source
-
-Install PSPSDK/PSPDEV with libpng, zlib and VRAM library, put `psp-config` on PATH and run `make -C source`. The generated headers contain only functional atlas coordinates/timings and memory-size metadata, not source artwork or audio. The executable has no bundled image/audio sections. `make -C source test-menu-nav` can run independently; full native tests require your own prepared local runtime data. See [QA-v46](docs/QA-v46.md).
-
-## По-русски
-
-Это хотфикс v46 с исходниками, готовым EBOOT **без оригинальных ресурсов** и офлайн-сборщиком. Для обновления нужна собственная подготовленная v40 и извлечённые `gamedata` / `gfxdata` из своей копии оригинальной PC-игры (не скачиваются скриптом). Команда выше создаёт новую папку, проверяет все 412 изменённых файлов и сохраняет исходную папку нетронутой. Собирать PSPSDK не надо. Резервную копию PSP/GAME/NFH сделай перед заменой; собранные личные игровые ресурсы не выкладывай. Проверены реальная победа, пакость с шариками, обнаружение, лай/оглушение и корректная дверь после восстановления; подробности и ограничения в QA-v46.
+## Credits / license
+See LICENSE and THIRD_PARTY_NOTICES.md. Original Neighbours from Hell rights belong to their respective owners; this project is unaffiliated.

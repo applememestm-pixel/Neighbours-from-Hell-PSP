@@ -43,8 +43,7 @@ int main(void) {
         snprintf(p,sizeof(p),"runtime_data/episodes/%s/scene.json",ids[e]);assert(nfh_pc_scene_load(p,&scene));assert(nfh_pc_scene_validate_routes(&scene));assert(nfh_runtime_init(&state,&data,&scene));
         int recipe=-1;for(int i=0;i<data.recipe_count;i++)if(!strcmp(data.recipes[i].target,"kit/microwavedirty"))recipe=i;assert(recipe>=0&&data.recipes[recipe].reachable);
         assert(nfh_gameplay_find_object(&data,"kit/fridge")>=0&&nfh_gameplay_find_object(&data,"kit/microwave")>=0);
-        interact_object("kit/fridge");assert(nfh_runtime_item_count(&state,"egg")==0);
-        state.x+=4;nfh_runtime_step(&state,&data,&scene,NFH_RT_INTERACT);assert(nfh_runtime_item_count(&state,"egg")==1);
+        interact_object("kit/fridge");assert(nfh_runtime_item_count(&state,"egg")==1);
         interact_object("kit/microwave");assert(state.recipe_ready[recipe]);assert(nfh_runtime_item_count(&state,"egg")==0);
         printf("PASS %-12s route to egg + collect + recipe apply\n",ids[e]);
     }
